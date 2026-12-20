@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+pydantic
+redis
+python-telegram-bot>=20.7
+httpx[socks]
