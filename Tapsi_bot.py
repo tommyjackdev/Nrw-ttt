@@ -1,3 +1,4 @@
+```python
 # -*- coding: utf-8 -*-
 import asyncio
 import csv
@@ -538,9 +539,87 @@ def fetch_all_tapsi_records(include_session: bool = True) -> list:
 
 
 def resolve_records_by_queries(queries: list, all_records: list = None):
-    """تطبیق لیست لایسنس‌ها/شماره‌ها/کدهای همکار با رکوردهای موجود در ردیس."""
+    """تطبیق فوق‌سریع کلیدهای لایسنس (مستقیم از ردیس) و شماره‌ها/کدهای همکار (سبک بدون فشار رم)."""
+    db = get_redis()
+    matched = []
+    matched_keys = set()
+    not_found = []
+
+    clean_queries = [(q or "").strip() for q in queries if (q or "").strip()]
+    if not clean_queries:
+        return [], []
+
+    if all_records is None and db:
+        # فاز ۱: جستجوی مستقیم کلیدهای TAPSI-* در ردیس بدون بارگذاری کل دیتابیس
+        direct_queries = []
+        other_queries = []
+        for q in clean_queries:
+            if q.upper().startswith("TAPSI-"):
+                direct_queries.append(q)
+            else:
+                other_queries.append(q)
+
+        if direct_queries:
+            norm_list = [normalize_license_key(q) for q in direct_queries]
+            redis_keys = [f"{REDIS_PREFIX}{nk}" for nk in norm_list]
+            raw_vals = _chunked_mget(db, redis_keys, chunk_size=100)
+            for orig_q, nk, raw in zip(direct_queries, norm_list, raw_vals):
+                obj = _safe_parse_json_dict(raw)
+                if obj is None:
+                    # تلاش مجدد با حروف اصلی/بزرگ
+                    _, fb_raw = find_redis_key_for_license(orig_q)
+                    obj = _safe_parse_json_dict(fb_raw) if fb_raw else None
+                if obj is not None:
+                    lk = (obj.get("license_key") or nk).upper()
+                    if lk not in matched_keys:
+                        matched_keys.add(lk)
+                        matched.append(obj)
+                else:
+                    not_found.append(orig_q)
+
+        if not other_queries:
+            return matched, not_found
+
+        # فاز ۲: برای شماره موبایل یا کد همکار، ابتدا سبک (بدون کوکی) جستجو می‌کنیم سپس فقط موارد پیداشده را کامل می‌خوانیم
+        light_records = fetch_all_tapsi_records(include_session=False)
+        by_phone = {}
+        by_partner = {}
+        for r in light_records:
+            ph = normalize_iran_phone(r.get("phone_number") or "")
+            if ph:
+                by_phone.setdefault(ph, []).append(r)
+            pc = (r.get("partner_code") or "").upper()
+            if pc:
+                by_partner.setdefault(pc, []).append(r)
+
+        need_full_keys = []
+        for q in other_queries:
+            q_phone = normalize_iran_phone(q)
+            hits = []
+            if q_phone and q_phone in by_phone:
+                hits = by_phone[q_phone]
+            elif q.upper() in by_partner:
+                hits = by_partner[q.upper()]
+            if not hits:
+                not_found.append(q)
+            else:
+                for h in hits:
+                    lk = (h.get("license_key") or "").upper()
+                    if lk and lk not in matched_keys:
+                        matched_keys.add(lk)
+                        need_full_keys.append(f"{REDIS_PREFIX}{normalize_license_key(lk)}")
+
+        if need_full_keys:
+            for raw in _chunked_mget(db, need_full_keys, chunk_size=100):
+                obj = _safe_parse_json_dict(raw)
+                if obj is not None:
+                    matched.append(obj)
+
+        return matched, not_found
+
+    # حالت fallback وقتی all_records صراحتاً پاس داده شده باشد
     if all_records is None:
-        all_records = fetch_all_tapsi_records()
+        all_records = fetch_all_tapsi_records(include_session=True)
 
     by_lic = {}
     by_phone = {}
@@ -556,14 +635,7 @@ def resolve_records_by_queries(queries: list, all_records: list = None):
         if pc:
             by_partner.setdefault(pc, []).append(r)
 
-    matched = []
-    matched_keys = set()
-    not_found = []
-
-    for q in queries:
-        q_clean = (q or "").strip()
-        if not q_clean:
-            continue
+    for q_clean in clean_queries:
         q_up = normalize_license_key(q_clean).upper()
         q_phone = normalize_iran_phone(q_clean)
         hits = []
@@ -1930,15 +2002,18 @@ def kb_discounts_menu(scope: str = "db") -> InlineKeyboardMarkup:
 def kb_database_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
+            InlineKeyboardButton("🔍 جستجو / حذف لایسنس", callback_data="tapsi_license_search_prompt"),
             InlineKeyboardButton("📋 لیست لایسنس و شماره", callback_data="tapsi_list_inline"),
-            InlineKeyboardButton("📄 گزارش متنی (TXT)", callback_data="tapsi_export_pairs"),
         ],
         [
-            InlineKeyboardButton("📥 فایل کوکی‌ها (TXT)", callback_data="tapsi_extract"),
+            InlineKeyboardButton("📄 گزارش متنی (TXT)", callback_data="tapsi_export_pairs"),
             InlineKeyboardButton("🔑 فقط کلیدها", callback_data="tapsi_export_keys"),
         ],
         [
+            InlineKeyboardButton("📥 فایل کوکی‌ها (TXT)", callback_data="tapsi_extract"),
             InlineKeyboardButton("📱 فقط شماره‌ها", callback_data="tapsi_export_phones"),
+        ],
+        [
             InlineKeyboardButton("📊 اکسل (CSV)", callback_data="tapsi_export_csv"),
         ],
         [
@@ -1999,6 +2074,78 @@ def kb_cancel_input() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ انصراف و بازگشت", callback_data="tapsi_cancel_input")]
     ])
+
+
+def build_partners_panel(partners: list) -> tuple:
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "👥 <b>مدیریت مجوز و سهمیه همکاران تپسی</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━\n",
+    ]
+    rows = [[InlineKeyboardButton("➕ ساخت کد اشتراک جدید", callback_data="tapsi_partner_add_prompt")]]
+
+    if not partners:
+        lines.append("هنوز هیچ کد اشتراکی نساخته‌اید. برای شروع روی دکمه بالا بزنید.")
+    else:
+        lines.append(f"تعداد کل همکاران: <code>{len(partners)}</code>")
+        lines.append("برای مدیریت (تغییر سقف، ریست مصرف، مسدودسازی یا حذف) روی نام هر همکار بزنید:")
+        for p in partners[:25]:
+            st = "🟢" if p.get("active", True) else "🔴"
+            used = int(p.get("used", 0))
+            limit = int(p.get("limit", 0))
+            code_p = str(p.get("code", "")).upper()
+            name_p = str(p.get("name", "همکار"))
+            rows.append([
+                InlineKeyboardButton(
+                    f"{st} {name_p} ({code_p}) | {used}/{limit}",
+                    callback_data=f"tapsi_partner_view_{code_p}",
+                )
+            ])
+
+    rows.append([InlineKeyboardButton("🔙 پنل اصلی", callback_data="tapsi_home")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_partner_detail_panel(p: dict) -> tuple:
+    code_p = str(p.get("code", "")).upper()
+    name_p = str(p.get("name", "همکار"))
+    active = bool(p.get("active", True))
+    used = int(p.get("used", 0))
+    limit = int(p.get("limit", 0))
+    rem = max(0, limit - used)
+    created = p.get("created_at", "-")
+    st_text = "🟢 فعال" if active else "🔴 مسدود"
+    toggle_btn = "🚫 مسدود کردن" if active else "🟢 فعال‌سازی مجدد"
+
+    text = (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 <b>مدیریت همکار: {esc(name_p)}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔑 کد اشتراک: <code>{esc(code_p)}</code>\n"
+        f"📡 وضعیت: <b>{st_text}</b>\n"
+        f"📊 مصرف‌شده: <code>{used} / {limit}</code> (باقی‌مانده: <code>{rem}</code>)\n"
+        f"⏰ تاریخ ساخت: <code>{esc(created)}</code>\n\n"
+        "عملیات مورد نظر را از دکمه‌های زیر انتخاب کنید:"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("➕ شارژ +10", callback_data=f"tapsi_partner_add10_{code_p}"),
+            InlineKeyboardButton("➕ شارژ +50", callback_data=f"tapsi_partner_add50_{code_p}"),
+        ],
+        [
+            InlineKeyboardButton("✏️ تغییر سقف دلخواه", callback_data=f"tapsi_partner_setlim_{code_p}"),
+            InlineKeyboardButton("♻️ صفر کردن مصرف", callback_data=f"tapsi_partner_reset_{code_p}"),
+        ],
+        [
+            InlineKeyboardButton(toggle_btn, callback_data=f"tapsi_partner_toggle_{code_p}"),
+            InlineKeyboardButton("🗑 حذف همکار", callback_data=f"tapsi_partner_delask_{code_p}"),
+        ],
+        [
+            InlineKeyboardButton("🔙 لیست همکاران", callback_data="tapsi_partners"),
+            InlineKeyboardButton("🏠 پنل اصلی", callback_data="tapsi_home"),
+        ],
+    ])
+    return text, kb
 
 
 def kb_back_to_main() -> InlineKeyboardMarkup:
@@ -2151,7 +2298,7 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
         )
         return
 
-    matched, not_found = resolve_records_by_queries(queries)
+    matched, not_found = await asyncio.to_thread(resolve_records_by_queries, queries)
     if not matched:
         await safe_reply_html(
             message,
@@ -2832,11 +2979,15 @@ async def restore_link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
+    text = update.effective_message.text or ""
     state = context.user_data.get("awaiting_input")
     if not state:
-        return
+        # اگر ادمین مستقیم لیست کلیدهای TAPSI-... را بدون زدن دکمه یا پس از ری‌استارت فرستاد، خودکار چک کن
+        if re.search(r"TAPSI-[A-Z0-9]{4,}", text, re.IGNORECASE):
+            state = "batch_discounts"
+        else:
+            return
 
-    text = update.effective_message.text or ""
     context.user_data.pop("awaiting_input", None)
 
     if state in ("proxy_set", "proxy_add"):
@@ -2891,6 +3042,103 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ کانال بکاپ خودکار روی <code>{esc(ch_raw)}</code> ذخیره و فعال شد.",
             reply_markup=kb_backup_menu(cfg),
         )
+        return
+
+    if state == "partner_add":
+        parts = text.strip().split()
+        if len(parts) < 2 or not parts[-1].isdigit() or int(parts[-1]) <= 0:
+            context.user_data["awaiting_input"] = "partner_add"
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ فرمت نامعتبر است. لطفاً <b>نام همکار</b> و <b>تعداد سهمیه</b> را با یک فاصله بفرستید (مثلاً: <code>Ali 50</code>):",
+                reply_markup=kb_cancel_input(),
+            )
+            return
+        limit = int(parts[-1])
+        name = " ".join(parts[:-1]).strip()
+        db = get_redis()
+        if not db:
+            await safe_reply_html(update.effective_message, "❌ دیتابیس ردیس متصل نیست!")
+            return
+        code_p = generate_partner_code()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pdata = {
+            "code": code_p,
+            "name": name,
+            "limit": limit,
+            "used": 0,
+            "active": True,
+            "created_at": now_str,
+        }
+        db.set(f"{PARTNER_PREFIX}{code_p}", json.dumps(pdata, ensure_ascii=False))
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_reply_html(update.effective_message, "✅ <b>کد اشتراک جدید ساخته شد!</b>\n\n" + txt, reply_markup=kb)
+        return
+
+    if isinstance(state, str) and state.startswith("partner_setlim:"):
+        code_p = state.split(":", 1)[1].strip().upper()
+        val_s = text.strip()
+        if not val_s.isdigit():
+            context.user_data["awaiting_input"] = state
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ لطفاً فقط یک عدد صحیح (مثلاً <code>100</code>) ارسال کنید:",
+                reply_markup=kb_cancel_input(),
+            )
+            return
+        db = get_redis()
+        rk, pdata = get_partner_record(code_p)
+        if not rk or not pdata or not db:
+            await safe_reply_html(update.effective_message, "❌ کد همکار یافت نشد.", reply_markup=kb_back_to_main())
+            return
+        pdata["limit"] = int(val_s)
+        pdata["active"] = True
+        db.set(rk, json.dumps(pdata, ensure_ascii=False))
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_reply_html(update.effective_message, "✅ <b>سقف سهمیه با موفقیت تغییر یافت!</b>\n\n" + txt, reply_markup=kb)
+        return
+
+    if state == "license_search":
+        q_str = text.strip().split()[0] if text.strip() else ""
+        if not q_str:
+            await safe_reply_html(update.effective_message, "⚠️ ورودی خالی است.", reply_markup=kb_database_menu())
+            return
+        matched, _ = await asyncio.to_thread(resolve_records_by_queries, [q_str])
+        if not matched:
+            await safe_reply_html(
+                update.effective_message,
+                f"❌ هیچ لایسنسی برای <code>{esc(q_str)}</code> یافت نشد.",
+                reply_markup=kb_database_menu(),
+            )
+            return
+        for item in matched[:5]:
+            lic = item.get("license_key", "-")
+            phone = item.get("phone_number", "نامشخص")
+            created = item.get("created_at", "-")
+            partner_name = item.get("partner_name", "نامشخص")
+            partner_code = item.get("partner_code", "-")
+            di = item.get("discounts_info") or {}
+            td = safe_int(di.get("total_discounts"), 0)
+            payload_bytes = json.dumps(item, ensure_ascii=False, indent=2).encode("utf-8")
+            doc = io.BytesIO(payload_bytes)
+            doc.name = f"{lic}_{phone}.json"
+            caption = (
+                "🔍 <b>اطلاعات لایسنس یافت‌شده:</b>\n\n"
+                f"🔑 لایسنس: <code>{esc(lic)}</code>\n"
+                f"📱 شماره: <code>{esc(phone)}</code>\n"
+                f"👤 سازنده: <code>{esc(partner_name)}</code> (<code>{esc(partner_code)}</code>)\n"
+                f"🎁 تخفیف‌های ذخیره‌شده: <code>{td}</code>\n"
+                f"⏰ زمان ثبت: <code>{esc(created)}</code>"
+            )
+            item_kb = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton("🎟 چک تخفیف آنلاین", callback_data=f"tapsi_lic_check_{lic}"),
+                    InlineKeyboardButton("🗑 حذف لایسنس", callback_data=f"tapsi_lic_del_{lic}"),
+                ],
+                [InlineKeyboardButton("🔙 منوی دیتابیس", callback_data="tapsi_menu_database")],
+            ])
+            await update.effective_message.reply_document(doc, caption=caption, parse_mode="HTML", reply_markup=item_kb)
+        return
 
 
 async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3371,34 +3619,143 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data_cb == "tapsi_partners":
         await query.answer()
         partners = await asyncio.to_thread(fetch_all_partners)
-        lines = [
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            "👥 <b>مدیریت مجوز و سهمیه همکاران تپسی</b>",
-            "━━━━━━━━━━━━━━━━━━━━━━\n",
-        ]
-        if not partners:
-            lines.append("هنوز هیچ کد اشتراکی نساخته‌اید.\n")
+        txt, kb = build_partners_panel(partners)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb == "tapsi_partner_add_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "partner_add"
+        await safe_edit_html(
+            query,
+            "➕ <b>ساخت کد اشتراک همکار جدید</b>\n\n"
+            "نام همکار و تعداد سهمیه مجاز را با یک فاصله ارسال کنید:\n"
+            "📌 مثال: <code>Ali 50</code>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb.startswith("tapsi_partner_view_"):
+        code_p = data_cb.replace("tapsi_partner_view_", "", 1).strip().upper()
+        _, pdata = get_partner_record(code_p)
+        if not pdata:
+            await query.answer("❌ این همکار یافت نشد.", show_alert=True)
+            return
+        await query.answer()
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb.startswith("tapsi_partner_add10_") or data_cb.startswith("tapsi_partner_add50_"):
+        add_val = 10 if "add10_" in data_cb else 50
+        code_p = data_cb.split("_", 3)[-1].strip().upper()
+        rk, pdata = get_partner_record(code_p)
+        if not rk or not pdata:
+            await query.answer("❌ همکار یافت نشد.", show_alert=True)
+            return
+        pdata["limit"] = int(pdata.get("limit", 0)) + add_val
+        pdata["active"] = True
+        db.set(rk, json.dumps(pdata, ensure_ascii=False))
+        await query.answer(f"✅ {add_val} عدد به سهمیه اضافه شد")
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb.startswith("tapsi_partner_setlim_"):
+        code_p = data_cb.replace("tapsi_partner_setlim_", "", 1).strip().upper()
+        context.user_data["awaiting_input"] = f"partner_setlim:{code_p}"
+        await query.answer()
+        await safe_edit_html(
+            query,
+            f"✏️ <b>تغییر سقف سهمیه کد <code>{esc(code_p)}</code></b>\n\n"
+            "عدد سقف جدید را ارسال کنید (مثلاً: <code>120</code>):",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb.startswith("tapsi_partner_reset_"):
+        code_p = data_cb.replace("tapsi_partner_reset_", "", 1).strip().upper()
+        rk, pdata = get_partner_record(code_p)
+        if not rk or not pdata:
+            await query.answer("❌ همکار یافت نشد.", show_alert=True)
+            return
+        pdata["used"] = 0
+        pdata["active"] = True
+        db.set(rk, json.dumps(pdata, ensure_ascii=False))
+        await query.answer("♻️ مصرف همکار صفر شد")
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb.startswith("tapsi_partner_toggle_"):
+        code_p = data_cb.replace("tapsi_partner_toggle_", "", 1).strip().upper()
+        rk, pdata = get_partner_record(code_p)
+        if not rk or not pdata:
+            await query.answer("❌ همکار یافت نشد.", show_alert=True)
+            return
+        pdata["active"] = not bool(pdata.get("active", True))
+        db.set(rk, json.dumps(pdata, ensure_ascii=False))
+        await query.answer("🟢 فعال شد" if pdata["active"] else "🚫 مسدود شد")
+        txt, kb = build_partner_detail_panel(pdata)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb.startswith("tapsi_partner_delask_"):
+        code_p = data_cb.replace("tapsi_partner_delask_", "", 1).strip().upper()
+        _, pdata = get_partner_record(code_p)
+        if not pdata:
+            await query.answer("❌ همکار یافت نشد.", show_alert=True)
+            return
+        await query.answer()
+        ckb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ بله، حذف شود", callback_data=f"tapsi_partner_delexec_{code_p}"),
+                InlineKeyboardButton("❌ انصراف", callback_data=f"tapsi_partner_view_{code_p}"),
+            ]
+        ])
+        await safe_edit_html(
+            query,
+            f"⚠️ آیا از حذف کامل همکار <b>{esc(pdata.get('name'))}</b> (<code>{esc(code_p)}</code>) مطمئن هستید؟",
+            reply_markup=ckb,
+        )
+        return
+
+    if data_cb.startswith("tapsi_partner_delexec_"):
+        code_p = data_cb.replace("tapsi_partner_delexec_", "", 1).strip().upper()
+        rk, _ = get_partner_record(code_p)
+        if rk:
+            db.delete(rk)
+        await query.answer("🗑 همکار حذف شد", show_alert=True)
+        partners = await asyncio.to_thread(fetch_all_partners)
+        txt, kb = build_partners_panel(partners)
+        await safe_edit_html(query, txt, reply_markup=kb)
+        return
+
+    if data_cb == "tapsi_license_search_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "license_search"
+        await safe_edit_html(
+            query,
+            "🔍 <b>جستجو و مدیریت لایسنس</b>\n\n"
+            "کلید لایسنس (<code>TAPSI-...</code>)، شماره موبایل (<code>0912...</code>) یا کد همکار (<code>SUB-...</code>) را ارسال کنید:",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb.startswith("tapsi_lic_del_"):
+        lic = data_cb.replace("tapsi_lic_del_", "", 1).strip()
+        rk, _ = find_redis_key_for_license(lic)
+        if rk and db.delete(rk):
+            await query.answer("✅ لایسنس حذف شد", show_alert=True)
+            await safe_reply_html(query.message, f"🗑 لایسنس <code>{esc(lic)}</code> با موفقیت حذف شد.", reply_markup=kb_database_menu())
         else:
-            for idx, p in enumerate(partners, start=1):
-                status_icon = "🟢 فعال" if p.get("active", True) else "🔴 مسدود"
-                used = int(p.get("used", 0))
-                limit = int(p.get("limit", 0))
-                rem = max(0, limit - used)
-                lines.append(
-                    f"{idx}. 👤 <b>{esc(p.get('name'))}</b> (<code>{esc(p.get('code'))}</code>)\n"
-                    f"   ├ وضعیت: {status_icon}\n"
-                    f"   └ مصرف‌شده: <code>{used} / {limit}</code> (باقی‌مانده: <code>{rem}</code>)\n"
-                )
+            await query.answer("⚠️ لایسنس یافت نشد", show_alert=True)
+        return
 
-        lines.append("📌 <b>دستورات مدیریت مجوزها:</b>")
-        lines.append("➕ ساخت مجوز جدید: <code>/add_user Ali 50</code>")
-        lines.append("🔄 تغییر سقف سهمیه: <code>/set_limit SUB-XXXXXX 100</code>")
-        lines.append("♻️ صفر کردن مصرف: <code>/reset_used SUB-XXXXXX</code>")
-        lines.append("🚫 مسدود کردن: <code>/block_user SUB-XXXXXX</code>")
-        lines.append("🟢 رفع مسدودیت: <code>/unblock_user SUB-XXXXXX</code>")
-        lines.append("🗑 حذف کد: <code>/del_user SUB-XXXXXX</code>")
-
-        await safe_edit_html(query, "\n".join(lines), reply_markup=kb_back_to_main())
+    if data_cb.startswith("tapsi_lic_check_"):
+        lic = data_cb.replace("tapsi_lic_check_", "", 1).strip()
+        await query.answer("🎟 بررسی آنلاین آغاز شد...")
+        await execute_batch_check(query.message, uid, lic)
         return
 
     need_session = data_cb in ("tapsi_extract", "tapsi_export_json")
@@ -4050,3 +4407,4 @@ async def health_check():
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
+```
