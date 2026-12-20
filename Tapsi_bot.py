@@ -1,0 +1,4052 @@
+# -*- coding: utf-8 -*-
+import asyncio
+import csv
+import gzip
+import html
+import http.cookiejar
+import io
+import json
+import secrets
+import zipfile
+import logging
+import os
+import re
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+import redis
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# --- لاگ‌ها ---
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+# --- متغیرهای محیطی (پشتیبانی از هر دو نام متغیر در Railway) ---
+TELEGRAM_BOT_TOKEN = (
+    os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("BOT_TOKEN")
+    or "توکن_ربات_تپسی_را_اینجا_بگذارید"
+).strip()
+
+allowed_users_env = os.getenv("ALLOWED_USER_IDS") or os.getenv("ADMIN_IDS") or ""
+ALLOWED_USER_IDS = [
+    int(x.strip()) for x in re.split(r"[,\s]+", allowed_users_env) if x.strip().isdigit()
+]
+
+REDIS_URL = os.getenv("REDIS_URL")
+PORT = int(os.getenv("PORT", 8000))
+DEFAULT_ENV_PROXY = (os.getenv("TAPSI_PROXY") or os.getenv("PROXY_URL") or "").strip()
+
+REDIS_PREFIX = "tapsi:license:"
+PARTNER_PREFIX = "tapsi:partner:"
+PROXY_CONFIG_KEY = "tapsi:settings:proxy"
+BACKUP_CONFIG_KEY = "tapsi:settings:backup"
+LAST_BATCH_PREFIX = "tapsi:last_batch:"
+
+BACKUP_CHANNEL_ID = (os.getenv("BACKUP_CHANNEL_ID") or "").strip()
+PUBLIC_BASE_URL = (
+    os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("RAILWAY_STATIC_URL")
+    or os.getenv("PUBLIC_BASE_URL")
+    or ""
+).strip().rstrip("/")
+if PUBLIC_BASE_URL and not PUBLIC_BASE_URL.startswith(("http://", "https://")):
+    PUBLIC_BASE_URL = "https://" + PUBLIC_BASE_URL
+RESTORE_TOKENS = {}  # token -> expire_ts
+try:
+    BACKUP_INTERVAL_HOURS = max(1.0, float(os.getenv("BACKUP_INTERVAL_HOURS") or 6))
+except ValueError:
+    BACKUP_INTERVAL_HOURS = 6.0
+
+# --- اندپوینت رسمی مرکز تخفیف وب‌اپلیکیشن تپسی ---
+TAPSI_DISCOUNTS_URL = "https://api.tapsi.cab/api/v3/superApp/discountCenter/getDiscounts"
+TAPSI_OPENID_TEST_URL = "https://api.tapsi.cab/api/v2/user/sso/.well-known/openid-configuration"
+
+TAPSI_CATEGORY_LABELS = {
+    "TAPSI_CAB": "خودرو",
+    "FOOD": "غذا",
+    "SHOP": "فروشگاه",
+    "TAPSI_DELIVERY": "ارسال بسته",
+    "MARKET": "سوپرمارکت",
+    "GARAGE": "خدمات خودرو",
+    "DOCTOR": "پزشک و دارو",
+}
+
+HTTP_EXECUTOR = ThreadPoolExecutor(max_workers=80)
+ACTIVE_SCANS = {}  # user_id -> {'cancel': asyncio.Event, 'task': asyncio.Task, 'started_at': float}
+REQUEST_LOG_BUFFER = deque(maxlen=60)
+_proxy_cycle_lock = threading.Lock()
+_proxy_rr_index = 0
+
+# --- اتصال به ردیس (با بازیابی خودکار اتصال) ---
+redis_client = None
+
+
+def get_redis():
+    global redis_client
+    if redis_client is not None:
+        try:
+            redis_client.ping()
+            return redis_client
+        except Exception:
+            redis_client = None
+
+    if REDIS_URL:
+        try:
+            redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+            redis_client.ping()
+            logger.info("✅ اتصال به ردیس (پروژه تپسی) برقرار شد.")
+            return redis_client
+        except Exception as e:
+            logger.error(f"❌ خطا در اتصال به ردیس تپسی: {e}")
+    return None
+
+
+get_redis()
+
+
+# ======================== توابع کمکی نمایش HTML و ایمن‌سازی ========================
+def esc(val) -> str:
+    return html.escape(str(val if val is not None else ""))
+
+
+def truncate_tg(text: str, limit: int = 3950) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n\n<i>... (ادامه در فایل خروجی کامل قابل مشاهده است)</i>"
+
+
+async def safe_reply_html(message, text: str, reply_markup=None):
+    try:
+        return await message.reply_text(
+            truncate_tg(text), reply_markup=reply_markup, parse_mode="HTML"
+        )
+    except BadRequest:
+        plain = re.sub(r"<[^>]+>", "", text)
+        return await message.reply_text(truncate_tg(plain), reply_markup=reply_markup)
+
+
+async def safe_edit_html(query, text: str, reply_markup=None):
+    try:
+        await query.edit_message_text(
+            truncate_tg(text), reply_markup=reply_markup, parse_mode="HTML"
+        )
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        plain = re.sub(r"<[^>]+>", "", text)
+        try:
+            await query.edit_message_text(truncate_tg(plain), reply_markup=reply_markup)
+        except Exception:
+            pass
+
+
+def safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except Exception:
+        return default
+
+
+# ======================== مدیریت و نرمال‌سازی پروکسی ========================
+def normalize_proxy_url(raw: str) -> str:
+    """پشتیبانی از فرمت‌های مختلف پروکسی HTTP/HTTPS/SOCKS5."""
+    s = (raw or "").strip()
+    if not s or s.startswith("#"):
+        return ""
+    s = s.replace("\u200c", "").strip()
+
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+        scheme = scheme.lower().strip()
+        if scheme not in ("http", "https", "socks5", "socks5h", "socks4"):
+            scheme = "http"
+        if "@" not in rest and rest.count(":") == 3:
+            host, port, user, pwd = rest.split(":", 3)
+            return f"{scheme}://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pwd, safe='')}@{host}:{port}"
+        return f"{scheme}://{rest}"
+
+    if "@" in s:
+        return f"http://{s}"
+
+    parts = s.split(":")
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{parts[0]}:{parts[1]}"
+    if len(parts) == 4:
+        if parts[1].isdigit():
+            host, port, user, pwd = parts
+            return f"http://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pwd, safe='')}@{host}:{port}"
+        if parts[3].isdigit():
+            user, pwd, host, port = parts
+            return f"http://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pwd, safe='')}@{host}:{port}"
+    return ""
+
+
+def mask_proxy_url(proxy_url: str) -> str:
+    if not proxy_url:
+        return "اتصال مستقیم"
+    try:
+        parsed = urllib.parse.urlparse(proxy_url)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        scheme = parsed.scheme or "http"
+        if parsed.username:
+            return f"{scheme}://{parsed.username}:***@{host}{port}"
+        return f"{scheme}://{host}{port}"
+    except Exception:
+        return proxy_url[:40]
+
+
+def extract_proxies_from_text(text: str) -> list:
+    proxies = []
+    seen = set()
+    for token in re.split(r"[\r\n,\s]+", text or ""):
+        norm = normalize_proxy_url(token)
+        if norm and norm not in seen:
+            seen.add(norm)
+            proxies.append(norm)
+    return proxies
+
+
+def default_proxy_config() -> dict:
+    env_list = extract_proxies_from_text(DEFAULT_ENV_PROXY) if DEFAULT_ENV_PROXY else []
+    return {
+        "enabled": bool(env_list),
+        "mode": "rotate" if len(env_list) > 1 else ("single" if env_list else "off"),
+        "proxies": env_list,
+        "timeout": 8,
+        "concurrency": 15,
+        "fallback_direct": False,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def get_proxy_config() -> dict:
+    db = get_redis()
+    base = default_proxy_config()
+    if not db:
+        return base
+    raw = db.get(PROXY_CONFIG_KEY)
+    if not raw:
+        return base
+    try:
+        saved = json.loads(raw)
+        if isinstance(saved, dict):
+            base.update(saved)
+    except Exception:
+        pass
+    proxies = [p for p in (base.get("proxies") or []) if isinstance(p, str) and p.strip()]
+    base["proxies"] = proxies
+    if not proxies:
+        base["enabled"] = False
+        base["mode"] = "off"
+    base["timeout"] = max(3, min(30, safe_int(base.get("timeout"), 8)))
+    base["concurrency"] = max(1, min(50, safe_int(base.get("concurrency"), 15)))
+    return base
+
+
+def save_proxy_config(cfg: dict) -> dict:
+    cfg = dict(cfg)
+    cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if not cfg.get("proxies"):
+        cfg["enabled"] = False
+        cfg["mode"] = "off"
+    db = get_redis()
+    if db:
+        try:
+            db.set(PROXY_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+        except Exception as e:
+            logger.error(f"Proxy config save error: {e}")
+    return cfg
+
+
+def pick_proxy_for_request(cfg: dict = None) -> str:
+    global _proxy_rr_index
+    if cfg is None:
+        cfg = get_proxy_config()
+    if not cfg.get("enabled"):
+        return ""
+    proxies = cfg.get("proxies") or []
+    if not proxies:
+        return ""
+    mode = cfg.get("mode", "rotate")
+    if mode == "single" or len(proxies) == 1:
+        return proxies[0]
+    with _proxy_cycle_lock:
+        chosen = proxies[_proxy_rr_index % len(proxies)]
+        _proxy_rr_index = (_proxy_rr_index + 1) % len(proxies)
+    return chosen
+
+
+# ======================== تولید کلید لایسنس تپسی و کد اشتراک همکار ========================
+def generate_tapsi_license() -> str:
+    return f"TAPSI-{str(uuid.uuid4())[:8].upper()}-{str(uuid.uuid4())[:8].upper()}"
+
+
+def generate_partner_code() -> str:
+    return f"SUB-{str(uuid.uuid4())[:6].upper()}"
+
+
+def normalize_license_key(raw_key: str) -> str:
+    cleaned = (raw_key or "").strip()
+    if cleaned.lower().startswith("tapsi-"):
+        return f"TAPSI-{cleaned[6:].upper()}"
+    return cleaned
+
+
+def find_redis_key_for_license(raw_key: str):
+    db = get_redis()
+    if not db:
+        return None, None
+    norm_key = normalize_license_key(raw_key)
+    candidates = [
+        f"{REDIS_PREFIX}{norm_key}",
+        f"{REDIS_PREFIX}{raw_key.strip()}",
+        f"{REDIS_PREFIX}{raw_key.strip().upper()}",
+    ]
+    for rk in candidates:
+        val = db.get(rk)
+        if val:
+            return rk, val
+    return None, None
+
+
+def get_partner_record(partner_code: str):
+    db = get_redis()
+    if not db or not partner_code:
+        return None, None
+    clean_code = partner_code.strip().upper()
+    rk = f"{PARTNER_PREFIX}{clean_code}"
+    raw = db.get(rk)
+    if not raw:
+        return None, None
+    try:
+        return rk, json.loads(raw)
+    except Exception:
+        return None, None
+
+
+def _chunked_mget(db, keys: list, chunk_size: int = 100) -> list:
+    values = []
+    for i in range(0, len(keys), chunk_size):
+        chunk = keys[i : i + chunk_size]
+        try:
+            vals = db.mget(chunk)
+            values.extend(vals)
+        except Exception as e:
+            logger.warning(f"mget chunk failed ({len(chunk)} keys), falling back to get(): {e}")
+            for k in chunk:
+                try:
+                    values.append(db.get(k))
+                except Exception:
+                    values.append(None)
+    return values
+
+
+def _safe_parse_json_dict(raw):
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, str):
+            obj = json.loads(obj)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def fetch_all_partners() -> list:
+    db = get_redis()
+    if not db:
+        return []
+    try:
+        keys = list(db.scan_iter(match=f"{PARTNER_PREFIX}*", count=200))
+    except Exception as e:
+        logger.error(f"Error scanning partners: {e}")
+        return []
+    if not keys:
+        return []
+    partners = []
+    for raw in _chunked_mget(db, keys, chunk_size=100):
+        obj = _safe_parse_json_dict(raw)
+        if obj is not None:
+            partners.append(obj)
+    partners.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return partners
+
+
+def normalize_iran_phone(raw_phone: str) -> str:
+    if not raw_phone:
+        return ""
+    digits = re.sub(r"\D", "", str(raw_phone))
+    if digits.startswith("989") and len(digits) == 12:
+        return "0" + digits[2:]
+    if digits.startswith("00989") and len(digits) == 14:
+        return "0" + digits[4:]
+    if digits.startswith("9") and len(digits) == 10:
+        return "0" + digits
+    if digits.startswith("09") and len(digits) == 11:
+        return digits
+    return ""
+
+
+def extract_phone_from_session(
+    local_storage_str: str, cookies_str: str = "", provided_phone: str = "unknown"
+) -> str:
+    norm_provided = normalize_iran_phone(provided_phone)
+    if norm_provided:
+        return norm_provided
+
+    priority_keys = (
+        "cellphone",
+        "phone",
+        "mobile",
+        "phone_number",
+        "phoneNumber",
+        "username",
+        "msisdn",
+        "user_phone",
+    )
+    if local_storage_str:
+        try:
+            parsed = json.loads(local_storage_str)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if any(pk in str(k).lower() for pk in priority_keys):
+                        candidate = normalize_iran_phone(str(v))
+                        if candidate:
+                            return candidate
+                    if isinstance(v, str) and (v.startswith("{") or v.startswith("[")):
+                        try:
+                            inner = json.loads(v)
+                            if isinstance(inner, dict):
+                                for ik, iv in inner.items():
+                                    if any(pk in str(ik).lower() for pk in priority_keys):
+                                        candidate = normalize_iran_phone(str(iv))
+                                        if candidate:
+                                            return candidate
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    combined = f"{local_storage_str or ''} {cookies_str or ''}"
+    matches = re.findall(r"(?:\+98|0098|98|0)?(9\d{9})\b", combined)
+    if matches:
+        return "0" + matches[0]
+
+    return provided_phone if provided_phone and provided_phone != "unknown" else "نامشخص"
+
+
+def extract_queries_from_input(raw_text: str) -> list:
+    """استخراج خودکار کلیدهای لایسنس تپسی، شماره‌های موبایل و کدهای همکار از متن یا فایل."""
+    if not raw_text:
+        return []
+    found = []
+    seen = set()
+
+    for m in re.findall(r"TAPSI-[A-Za-z0-9]{4,16}-[A-Za-z0-9]{4,16}", raw_text, flags=re.IGNORECASE):
+        norm = normalize_license_key(m)
+        if norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    for m in re.findall(r"SUB-[A-Za-z0-9]{4,12}", raw_text, flags=re.IGNORECASE):
+        up = m.upper()
+        if up not in seen:
+            seen.add(up)
+            found.append(up)
+
+    for m in re.findall(r"(?:\+98|0098|98|0)?9\d{9}", raw_text):
+        p = normalize_iran_phone(m)
+        if p and p not in seen:
+            seen.add(p)
+            found.append(p)
+
+    if not found:
+        for line in raw_text.splitlines():
+            token = line.strip()
+            if token and token not in seen:
+                seen.add(token)
+                found.append(token)
+    return found
+
+
+def count_tapsi_licenses() -> int:
+    """شمارش سریع تعداد لایسنس‌ها بدون بارگذاری کوکی‌ها و LocalStorage در رم."""
+    db = get_redis()
+    if not db:
+        return 0
+    try:
+        return sum(1 for _ in db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
+    except Exception as e:
+        logger.error(f"Error counting tapsi licenses: {e}")
+        return 0
+
+
+def fetch_all_tapsi_records(include_session: bool = True) -> list:
+    db = get_redis()
+    if not db:
+        return []
+    try:
+        keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=200))
+    except Exception as e:
+        logger.error(f"Error scanning tapsi records: {e}")
+        return []
+    if not keys:
+        return []
+
+    records = []
+    for raw in _chunked_mget(db, keys, chunk_size=100):
+        obj = _safe_parse_json_dict(raw)
+        if obj is not None:
+            if not include_session:
+                obj.pop("cookies", None)
+                obj.pop("local_storage", None)
+            records.append(obj)
+
+    records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return records
+
+
+def resolve_records_by_queries(queries: list, all_records: list = None):
+    """تطبیق لیست لایسنس‌ها/شماره‌ها/کدهای همکار با رکوردهای موجود در ردیس."""
+    if all_records is None:
+        all_records = fetch_all_tapsi_records()
+
+    by_lic = {}
+    by_phone = {}
+    by_partner = {}
+    for r in all_records:
+        lk = (r.get("license_key") or "").upper()
+        if lk:
+            by_lic[lk] = r
+        ph = normalize_iran_phone(r.get("phone_number") or "")
+        if ph:
+            by_phone.setdefault(ph, []).append(r)
+        pc = (r.get("partner_code") or "").upper()
+        if pc:
+            by_partner.setdefault(pc, []).append(r)
+
+    matched = []
+    matched_keys = set()
+    not_found = []
+
+    for q in queries:
+        q_clean = (q or "").strip()
+        if not q_clean:
+            continue
+        q_up = normalize_license_key(q_clean).upper()
+        q_phone = normalize_iran_phone(q_clean)
+        hits = []
+        if q_up in by_lic:
+            hits = [by_lic[q_up]]
+        elif q_phone and q_phone in by_phone:
+            hits = by_phone[q_phone]
+        elif q_clean.upper() in by_partner:
+            hits = by_partner[q_clean.upper()]
+
+        if not hits:
+            not_found.append(q_clean)
+        else:
+            for r in hits:
+                rk = (r.get("license_key") or "").upper()
+                if rk and rk not in matched_keys:
+                    matched_keys.add(rk)
+                    matched.append(r)
+
+    return matched, not_found
+
+
+# ======================== استخراج هوشمند احراز هویت و چکر تخفیف تپسی ========================
+def _parse_cookie_pairs(cookies_str: str) -> dict:
+    """استخراج دیکشنری کوکی‌ها از رشته خام Cookie یا JSON."""
+    jar = {}
+    raw = (cookies_str or "").strip()
+    if not raw or raw.lower() == "empty":
+        return jar
+
+    if raw.startswith("{") or raw.startswith("["):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, dict) and item.get("name"):
+                        jar[str(item["name"]).strip()] = str(item.get("value", "")).strip()
+                if jar:
+                    return jar
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(v, (str, int, float)):
+                        jar[str(k).strip()] = str(v).strip()
+                if jar:
+                    return jar
+        except Exception:
+            pass
+
+    for chunk in re.split(r"[;\r\n]+", raw):
+        part = chunk.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k and k.lower() not in ("path", "domain", "expires", "max-age", "samesite", "secure", "httponly"):
+            jar[k] = v
+    return jar
+
+
+def _extract_token_from_local_storage(local_storage_str: str) -> str:
+    """جستجوی بازگشتی برای accessToken در LocalStorage."""
+    raw = (local_storage_str or "").strip()
+    if not raw or raw == "{}":
+        return ""
+
+    candidates = []
+
+    def walk(obj, depth=0):
+        if depth > 5 or obj is None:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if isinstance(v, str):
+                    vs = v.strip()
+                    if any(tk in kl for tk in ("accesstoken", "access_token", "id_token", "tapsi_token", "token")):
+                        if 20 <= len(vs) <= 4096 and not vs.startswith("{") and not vs.startswith("["):
+                            priority = 0 if "access" in kl else 1
+                            candidates.append((priority, vs))
+                    if (vs.startswith("{") and vs.endswith("}")) or (vs.startswith("[") and vs.endswith("]")):
+                        try:
+                            walk(json.loads(vs), depth + 1)
+                        except Exception:
+                            pass
+                elif isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:30]:
+                walk(item, depth + 1)
+
+    try:
+        parsed = json.loads(raw)
+        walk(parsed)
+    except Exception:
+        pass
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+    return ""
+
+
+def extract_tapsi_auth_from_session(cookies_str: str, local_storage_str: str = "") -> dict:
+    """ساخت هدر Cookie و استخراج توکن احتمالی برای تماس با API مرکز تخفیف تپسی."""
+    jar = _parse_cookie_pairs(cookies_str)
+    access_token = ""
+    for k, v in jar.items():
+        if k.lower() in ("accesstoken", "access_token", "tapsi_access_token"):
+            access_token = v
+            break
+
+    if not access_token:
+        access_token = _extract_token_from_local_storage(local_storage_str)
+        if access_token and "accessToken" not in jar:
+            jar["accessToken"] = access_token
+
+    cookie_header = "; ".join(f"{k}={v}" for k, v in jar.items() if k and v is not None)
+    return {
+        "cookie_header": cookie_header,
+        "access_token": access_token,
+        "cookies_count": len(jar),
+    }
+
+
+def _record_request_log(method: str, url: str, status: int, latency_ms: int, proxy_url: str, note: str = ""):
+    short_path = urllib.parse.urlparse(url).path or url
+    ts = datetime.now().strftime("%H:%M:%S")
+    p_masked = mask_proxy_url(proxy_url)
+    entry = f"[{ts}] {method} {short_path} -> HTTP {status} ({latency_ms}ms) | {p_masked}" + (
+        f" | {note}" if note else ""
+    )
+    REQUEST_LOG_BUFFER.appendleft(entry)
+    logger.info(f"🌐 {entry}")
+
+
+async def _get_pooled_async_client(clients_pool: dict, proxy_url: str, timeout: int):
+    import httpx
+
+    key = (proxy_url or "", int(timeout))
+    client = clients_pool.get(key)
+    if client is not None:
+        return client
+    t_obj = httpx.Timeout(float(timeout), connect=min(float(timeout), 4.0))
+    limits = httpx.Limits(max_connections=160, max_keepalive_connections=80, keepalive_expiry=30.0)
+    stateless_jar = http.cookiejar.CookieJar(
+        policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+    )
+    kwargs = {
+        "timeout": t_obj,
+        "verify": False,
+        "follow_redirects": True,
+        "limits": limits,
+        "cookies": stateless_jar,
+    }
+    if proxy_url:
+        try:
+            client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
+        except TypeError:
+            client = httpx.AsyncClient(proxies=proxy_url, **kwargs)
+    else:
+        client = httpx.AsyncClient(**kwargs)
+    clients_pool[key] = client
+    return client
+
+
+def _sync_http_json_request(
+    url: str,
+    method: str = "GET",
+    headers: dict = None,
+    body_dict: dict = None,
+    timeout: int = 8,
+    proxy_url: str = "",
+):
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://app.tapsi.cab",
+        "Referer": "https://app.tapsi.cab/discount-center/",
+        "x-agent": "v2.2|passenger|WEB|9.6.1||10|||||||||||||||",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    data_bytes = json.dumps(body_dict).encode("utf-8") if body_dict is not None else None
+    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method.upper())
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    handlers = [urllib.request.HTTPSHandler(context=ctx)]
+    if proxy_url and not proxy_url.lower().startswith("socks"):
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
+
+    start_ts = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.getcode()
+            raw = resp.read().decode("utf-8", errors="ignore")
+            ms = int((time.monotonic() - start_ts) * 1000)
+            try:
+                js = json.loads(raw)
+                if not isinstance(js, dict):
+                    js = {"data": js}
+            except Exception:
+                js = {}
+            _record_request_log(method, url, status, ms, proxy_url, note="OK")
+            return status, js, ""
+    except urllib.error.HTTPError as e:
+        ms = int((time.monotonic() - start_ts) * 1000)
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        try:
+            js = json.loads(raw) if raw else {}
+        except Exception:
+            js = {}
+        err_msg = f"HTTP {e.code}: {raw.strip().replace(chr(10), ' ')[:60]}"
+        _record_request_log(method, url, e.code, ms, proxy_url, note=err_msg[:70])
+        return e.code, js, err_msg
+    except Exception as e:
+        ms = int((time.monotonic() - start_ts) * 1000)
+        err_s = str(e)
+        _record_request_log(method, url, 0, ms, proxy_url, note=err_s[:80])
+        return 0, {}, err_s
+
+
+async def _async_http_json_request(
+    url: str,
+    method: str = "GET",
+    headers: dict = None,
+    body_dict: dict = None,
+    timeout: int = 8,
+    proxy_url: str = "",
+    clients_pool: dict = None,
+):
+    """درخواست غیرمسدودکننده و پرسرعت HTTP با اتصال پایدار (Keep-Alive Pool)."""
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://app.tapsi.cab",
+        "Referer": "https://app.tapsi.cab/discount-center/",
+        "x-agent": "v2.2|passenger|WEB|9.6.1||10|||||||||||||||",
+    }
+    if headers:
+        req_headers.update(headers)
+
+    start_ts = time.monotonic()
+    try:
+        import httpx
+
+        owned_client = None
+        if clients_pool is not None:
+            client = await _get_pooled_async_client(clients_pool, proxy_url, timeout)
+        else:
+            t_obj = httpx.Timeout(float(timeout), connect=min(float(timeout), 4.0))
+            stateless_jar = http.cookiejar.CookieJar(
+                policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+            )
+            kwargs = {
+                "timeout": t_obj,
+                "verify": False,
+                "follow_redirects": True,
+                "cookies": stateless_jar,
+            }
+            if proxy_url:
+                try:
+                    owned_client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
+                except TypeError:
+                    owned_client = httpx.AsyncClient(proxies=proxy_url, **kwargs)
+            else:
+                owned_client = httpx.AsyncClient(**kwargs)
+            client = owned_client
+
+        try:
+            if method.upper() == "POST":
+                resp = await client.post(url, headers=req_headers, json=body_dict)
+            else:
+                resp = await client.get(url, headers=req_headers)
+            ms = int((time.monotonic() - start_ts) * 1000)
+            raw_snip = (resp.text or "").strip().replace("\n", " ")[:120]
+            try:
+                js = resp.json()
+                if not isinstance(js, dict):
+                    js = {"data": js}
+            except Exception:
+                js = {}
+            err_msg = "" if resp.status_code == 200 else f"HTTP {resp.status_code}: {raw_snip[:60]}"
+            _record_request_log(
+                method, url, resp.status_code, ms, proxy_url, note=(err_msg[:70] if err_msg else "OK")
+            )
+            return resp.status_code, js, err_msg
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
+    except ImportError:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            HTTP_EXECUTOR, _sync_http_json_request, url, method, headers, body_dict, timeout, proxy_url
+        )
+    except Exception as e:
+        ms = int((time.monotonic() - start_ts) * 1000)
+        err_s = str(e)
+        _record_request_log(method, url, 0, ms, proxy_url, note=err_s[:80])
+        return 0, {}, err_s
+
+
+async def _async_test_proxy(proxy_url: str, timeout: int = 8) -> dict:
+    start = time.monotonic()
+    status, _, err = await _async_http_json_request(
+        TAPSI_OPENID_TEST_URL, method="GET", timeout=timeout, proxy_url=proxy_url
+    )
+    ms = int((time.monotonic() - start) * 1000)
+    ok = status == 200
+    return {
+        "ok": ok,
+        "status": status,
+        "latency_ms": ms,
+        "proxy": mask_proxy_url(proxy_url),
+        "error": err if not ok else "",
+    }
+
+
+def parse_tapsi_discounts_payload(payload: dict) -> dict:
+    """پارس کردن پاسخ رسمی https://api.tapsi.cab/api/v3/superApp/discountCenter/getDiscounts."""
+    cat_map = dict(TAPSI_CATEGORY_LABELS)
+    raw_cats = payload.get("categories") if isinstance(payload, dict) else []
+    if isinstance(raw_cats, list):
+        for c in raw_cats:
+            if isinstance(c, dict) and c.get("key") and c.get("text"):
+                cat_map[str(c["key"]).strip().upper()] = str(c["text"]).strip()
+
+    raw_discounts = payload.get("discounts") if isinstance(payload, dict) else []
+    if not isinstance(raw_discounts, list):
+        raw_discounts = []
+
+    parsed_items = []
+    category_counts = {}
+    food_count = 0
+    cab_count = 0
+    market_count = 0
+    delivery_count = 0
+    shop_count = 0
+    other_count = 0
+    expiring_count = 0
+
+    for d in raw_discounts:
+        if not isinstance(d, dict):
+            continue
+        cat_keys = [str(ck).strip().upper() for ck in (d.get("categoryKeys") or []) if ck]
+        cat_names = [cat_map.get(ck, ck) for ck in cat_keys]
+        title = str(d.get("title") or "").strip()
+        description = str(d.get("description") or "").strip()
+        coupon_code = str(d.get("couponCode") or d.get("code") or "").strip()
+        d_type = str(d.get("type") or "COUPON").strip()
+        status = str(d.get("status") or "").strip()
+        expiring = bool(d.get("expiring", False))
+        seen = bool(d.get("seen", False))
+        d_id = str(d.get("id") or "").strip()
+
+        if expiring:
+            expiring_count += 1
+
+        matched_primary = False
+        if "FOOD" in cat_keys:
+            food_count += 1
+            matched_primary = True
+        if "TAPSI_CAB" in cat_keys:
+            cab_count += 1
+            matched_primary = True
+        if "MARKET" in cat_keys:
+            market_count += 1
+            matched_primary = True
+        if "TAPSI_DELIVERY" in cat_keys:
+            delivery_count += 1
+            matched_primary = True
+        if "SHOP" in cat_keys:
+            shop_count += 1
+            matched_primary = True
+        if not matched_primary:
+            other_count += 1
+
+        for ck in cat_keys or ["OTHER"]:
+            cname = cat_map.get(ck, ck)
+            category_counts[cname] = category_counts.get(cname, 0) + 1
+
+        parsed_items.append({
+            "id": d_id,
+            "title": title,
+            "description": description,
+            "coupon_code": coupon_code,
+            "type": d_type,
+            "status": status,
+            "category_keys": cat_keys,
+            "category_names": cat_names,
+            "expiring": expiring,
+            "seen": seen,
+        })
+
+    return {
+        "total_discounts": len(parsed_items),
+        "food_count": food_count,
+        "cab_count": cab_count,
+        "market_count": market_count,
+        "delivery_count": delivery_count,
+        "shop_count": shop_count,
+        "other_count": other_count,
+        "expiring_count": expiring_count,
+        "category_counts": category_counts,
+        "discounts": parsed_items,
+    }
+
+
+async def inspect_tapsi_account_discounts(
+    cookies_str: str,
+    local_storage_str: str = "",
+    proxy_cfg: dict = None,
+    clients_pool: dict = None,
+) -> dict:
+    """بررسی آنلاین مرکز تخفیف یک نشست تپسی با پشتیبانی از پروکسی چرخشی و Pool."""
+    checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    auth = extract_tapsi_auth_from_session(cookies_str, local_storage_str)
+    cookie_header = auth["cookie_header"]
+    access_token = auth["access_token"]
+
+    result = {
+        "status": "unknown",
+        "http_status": 0,
+        "error": "",
+        "checked_at": checked_at,
+        "proxy_used": "اتصال مستقیم",
+        "total_discounts": 0,
+        "food_count": 0,
+        "cab_count": 0,
+        "market_count": 0,
+        "delivery_count": 0,
+        "shop_count": 0,
+        "other_count": 0,
+        "expiring_count": 0,
+        "category_counts": {},
+        "discounts": [],
+    }
+
+    if not cookie_header and not access_token:
+        result["status"] = "no_auth"
+        result["error"] = "کوکی یا توکن نشست در رکورد یافت نشد"
+        return result
+
+    cfg = proxy_cfg if proxy_cfg is not None else get_proxy_config()
+    timeout = safe_int(cfg.get("timeout"), 8)
+    fallback_direct = bool(cfg.get("fallback_direct", False))
+    proxy_url = pick_proxy_for_request(cfg)
+    result["proxy_used"] = mask_proxy_url(proxy_url)
+
+    headers = {}
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+
+    async def do_call(hdrs: dict, p_url: str):
+        return await _async_http_json_request(
+            TAPSI_DISCOUNTS_URL,
+            method="GET",
+            headers=hdrs,
+            timeout=timeout,
+            proxy_url=p_url,
+            clients_pool=clients_pool,
+        )
+
+    status, js, err = await do_call(headers, proxy_url)
+
+    # اگر با پروکسی خطای شبکه/تایم‌اوت یا 403 خورد و پروکسی دیگری موجود است یک بار چرخش کن
+    if status in (0, 403, 429, 502, 503) and proxy_url:
+        if len(cfg.get("proxies") or []) > 1 and cfg.get("mode") == "rotate":
+            alt_proxy = pick_proxy_for_request(cfg)
+            if alt_proxy and alt_proxy != proxy_url:
+                proxy_url = alt_proxy
+                result["proxy_used"] = mask_proxy_url(proxy_url)
+                status, js, err = await do_call(headers, proxy_url)
+
+        if status in (0, 403, 502, 503) and fallback_direct:
+            proxy_url = ""
+            result["proxy_used"] = "اتصال مستقیم (Fallback)"
+            status, js, err = await do_call(headers, "")
+
+    # اگر 401 بود و access_token داشتیم، یک بار با Authorization: Bearer تست کن
+    if status == 401 and access_token:
+        bearer_headers = dict(headers)
+        bearer_headers["Authorization"] = f"Bearer {access_token}"
+        status, js, err = await do_call(bearer_headers, proxy_url)
+
+    result["http_status"] = status
+    if status == 200 and isinstance(js, dict) and ("discounts" in js or "categories" in js):
+        parsed = parse_tapsi_discounts_payload(js)
+        result.update(parsed)
+        result["status"] = "ok"
+        result["error"] = ""
+    elif status in (401, 403):
+        result["status"] = "expired" if status == 401 else "blocked_403"
+        result["error"] = (
+            "نشست منقضی یا غیرمجاز است (401)"
+            if status == 401
+            else "مسدودیت IP / آروان (403) - از پروکسی ایران استفاده کنید"
+        )
+    else:
+        result["status"] = "error"
+        result["error"] = err or f"HTTP {status}"
+
+    return result
+
+
+# ======================== مرتب‌سازی، فیلتر و گزارش‌سازی تخفیف‌ها ========================
+def sort_records_by_discounts(records: list) -> list:
+    return sorted(
+        records,
+        key=lambda r: (
+            safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0),
+            safe_int((r.get("discounts_info") or {}).get("food_count"), 0),
+            safe_int((r.get("discounts_info") or {}).get("cab_count"), 0),
+            r.get("created_at", ""),
+        ),
+        reverse=True,
+    )
+
+
+def filter_records_by_mode(records: list, mode: str) -> list:
+    if mode == "with_discounts":
+        return [r for r in records if safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0) > 0]
+    if mode == "food":
+        return [r for r in records if safe_int((r.get("discounts_info") or {}).get("food_count"), 0) > 0]
+    if mode == "cab":
+        return [r for r in records if safe_int((r.get("discounts_info") or {}).get("cab_count"), 0) > 0]
+    if mode == "market":
+        return [r for r in records if safe_int((r.get("discounts_info") or {}).get("market_count"), 0) > 0]
+    if mode == "expired":
+        return [r for r in records if (r.get("discounts_info") or {}).get("status") == "expired"]
+    return list(records)
+
+
+def filter_discounts_by_mode(discounts: list, mode: str) -> list:
+    if mode == "food":
+        return [d for d in discounts if "FOOD" in (d.get("category_keys") or [])]
+    if mode == "cab":
+        return [d for d in discounts if "TAPSI_CAB" in (d.get("category_keys") or [])]
+    if mode == "market":
+        return [d for d in discounts if "MARKET" in (d.get("category_keys") or [])]
+    return list(discounts)
+
+
+def compute_discounts_summary(records: list) -> dict:
+    total = len(records)
+    checked = 0
+    ok_cnt = 0
+    with_discounts = 0
+    total_discounts = 0
+    food_accounts = 0
+    cab_accounts = 0
+    market_accounts = 0
+    expired_cnt = 0
+    blocked_cnt = 0
+    error_cnt = 0
+
+    for r in records:
+        di = r.get("discounts_info")
+        if not isinstance(di, dict):
+            continue
+        checked += 1
+        st = di.get("status", "")
+        if st == "ok":
+            ok_cnt += 1
+            td = safe_int(di.get("total_discounts"), 0)
+            total_discounts += td
+            if td > 0:
+                with_discounts += 1
+            if safe_int(di.get("food_count"), 0) > 0:
+                food_accounts += 1
+            if safe_int(di.get("cab_count"), 0) > 0:
+                cab_accounts += 1
+            if safe_int(di.get("market_count"), 0) > 0:
+                market_accounts += 1
+        elif st == "expired":
+            expired_cnt += 1
+        elif st == "blocked_403":
+            blocked_cnt += 1
+        else:
+            error_cnt += 1
+
+    return {
+        "total": total,
+        "checked": checked,
+        "ok": ok_cnt,
+        "with_discounts": with_discounts,
+        "total_discounts": total_discounts,
+        "food_accounts": food_accounts,
+        "cab_accounts": cab_accounts,
+        "market_accounts": market_accounts,
+        "expired": expired_cnt,
+        "blocked": blocked_cnt,
+        "errors": error_cnt,
+    }
+
+
+def format_single_account_discounts_html(record: dict) -> str:
+    lic = record.get("license_key", "-")
+    phone = record.get("phone_number", "نامشخص")
+    di = record.get("discounts_info") or {}
+    st = di.get("status", "unknown")
+    checked_at = di.get("checked_at", "-")
+    proxy_used = di.get("proxy_used", "-")
+
+    status_map = {
+        "ok": "🟢 سالم",
+        "expired": "🔴 منقضی (401)",
+        "blocked_403": "🟠 مسدودیت IP (403)",
+        "no_auth": "⚪️ بدون کوکی/توکن",
+        "error": "⚠️ خطا در اتصال",
+    }
+    st_label = status_map.get(st, st)
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "🎟 <b>نتیجه بررسی تخفیف‌های تپسی</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"📱 شماره: <code>{esc(phone)}</code>",
+        f"🔑 لایسنس: <code>{esc(lic)}</code>",
+        f"📡 وضعیت نشست: <b>{esc(st_label)}</b>",
+        f"🛡 مسیر اتصال: <code>{esc(proxy_used)}</code>",
+        f"🕒 زمان بررسی: <code>{esc(checked_at)}</code>",
+    ]
+    if di.get("error"):
+        lines.append(f"⚠️ خطا: <code>{esc(di['error'])}</code>")
+
+    discounts = di.get("discounts") or []
+    lines.append(f"\n🎁 تعداد تخفیف فعال: <b>{len(discounts)}</b>")
+    if discounts:
+        lines.append("──────────────────────")
+        for idx, d in enumerate(discounts[:15], start=1):
+            cats = "، ".join(d.get("category_names") or ["عمومی"])
+            code = d.get("coupon_code") or "-"
+            desc = d.get("description") or ""
+            exp_tag = " ⏳" if d.get("expiring") else ""
+            lines.append(
+                f"{idx}. <b>[{esc(cats)}]</b>{exp_tag} {esc(d.get('title', ''))}\n"
+                f"   🏷 کد: <code>{esc(code)}</code>"
+                + (f" | {esc(desc)}" if desc else "")
+            )
+    return "\n".join(lines)
+
+
+def build_summary_html(records: list, heading: str, not_found: list = None) -> str:
+    s = compute_discounts_summary(records)
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🎟 <b>{esc(heading)}</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🗂 کل رکوردها: <code>{s['total']}</code> (بررسی‌شده: <code>{s['checked']}</code>)",
+        f"🟢 نشست سالم: <code>{s['ok']}</code> | 🔴 منقضی: <code>{s['expired']}</code>",
+    ]
+    if s["blocked"] or s["errors"]:
+        lines.append(f"🟠 بلاک ۴۰۳: <code>{s['blocked']}</code> | ⚠️ خطای شبکه: <code>{s['errors']}</code>")
+    lines.extend([
+        "──────────────────────",
+        f"🎁 اکانت‌های تخفیف‌دار: <b>{s['with_discounts']}</b> (مجموع <b>{s['total_discounts']}</b> کد)",
+        f"🍔 تخفیف غذا: <code>{s['food_accounts']}</code> | 🚕 خودرو: <code>{s['cab_accounts']}</code> | 🛒 مارکت: <code>{s['market_accounts']}</code>",
+    ])
+    if not_found:
+        lines.append(f"❓ یافت‌نشده در دیتابیس: <code>{len(not_found)}</code>")
+    return "\n".join(lines)
+
+
+def build_inline_discounts_list_html(records: list, mode: str = "with_discounts", limit: int = 15) -> str:
+    filtered = sort_records_by_discounts(filter_records_by_mode(records, mode))
+    mode_titles = {
+        "with_discounts": "اکانت‌های دارای تخفیف فعال",
+        "food": "اکانت‌های دارای تخفیف تپسی فود",
+        "cab": "اکانت‌های دارای تخفیف سفر (خودرو)",
+        "market": "اکانت‌های دارای تخفیف سوپرمارکت",
+    }
+    title = mode_titles.get(mode, "لیست تخفیف‌ها")
+
+    if not filtered:
+        return f"📭 هیچ رکوردی برای <b>{esc(title)}</b> یافت نشد."
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"🎁 <b>{esc(title)}</b> ({min(len(filtered), limit)} از {len(filtered)})",
+        "━━━━━━━━━━━━━━━━━━━━━━\n",
+    ]
+    for idx, r in enumerate(filtered[:limit], start=1):
+        lic = r.get("license_key", "-")
+        phone = r.get("phone_number", "نامشخص")
+        di = r.get("discounts_info") or {}
+        d_list = filter_discounts_by_mode(di.get("discounts") or [], mode)
+        lines.append(f"<b>{idx}.</b> 📱 <code>{esc(phone)}</code> | 🔑 <code>{esc(lic)}</code> (<b>{len(d_list)}</b> کد)")
+        for d in d_list[:3]:
+            cats = "، ".join(d.get("category_names") or [])
+            code = d.get("coupon_code") or "-"
+            short_title = (d.get("title") or "")[:90]
+            lines.append(f"   • [{esc(cats)}] <code>{esc(code)}</code> — {esc(short_title)}")
+        if len(d_list) > 3:
+            lines.append(f"   <i>... و {len(d_list) - 3} تخفیف دیگر</i>")
+    if len(filtered) > limit:
+        lines.append(f"\n💡 <i>برای مشاهده کامل همه {len(filtered)} اکانت، فایل TXT یا CSV را دریافت کنید.</i>")
+    return "\n".join(lines)
+
+
+def build_discounts_txt_report(records: list, mode: str = "with_discounts", title_prefix: str = "", not_found: list = None) -> str:
+    filtered = sort_records_by_discounts(filter_records_by_mode(records, mode))
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "=" * 55,
+        f"  گزارش تخفیف‌های تپسی ({title_prefix or mode})",
+        f"  تاریخ: {now_str} | تعداد رکورد: {len(filtered)}",
+        "=" * 55,
+        "",
+    ]
+    for idx, r in enumerate(filtered, start=1):
+        lic = r.get("license_key", "-")
+        phone = r.get("phone_number", "نامشخص")
+        pname = r.get("partner_name", "-")
+        di = r.get("discounts_info") or {}
+        d_list = filter_discounts_by_mode(di.get("discounts") or [], mode)
+        lines.append(f"[{idx}] شماره: {phone} | لایسنس: {lic} | همکار: {pname} | وضعیت: {di.get('status', '-')} | تعداد تخفیف: {len(d_list)}")
+        for j, d in enumerate(d_list, start=1):
+            cats = ", ".join(d.get("category_names") or ["عمومی"])
+            code = d.get("coupon_code") or "-"
+            desc = d.get("description") or ""
+            exp = " [در حال انقضا]" if d.get("expiring") else ""
+            lines.append(f"    ({j}) [{cats}] کد: {code}{exp}")
+            lines.append(f"        عنوان: {d.get('title', '')}")
+            if desc:
+                lines.append(f"        توضیح: {desc}")
+        lines.append("-" * 55)
+
+    if not_found:
+        lines.append("\nموارد یافت‌نشده در دیتابیس:")
+        for nf in not_found:
+            lines.append(f" - {nf}")
+    return "\n".join(lines)
+
+
+def build_discounts_csv_bytes(records: list, mode: str = "all") -> bytes:
+    filtered = sort_records_by_discounts(filter_records_by_mode(records, mode))
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "ردیف",
+        "شماره موبایل",
+        "کلید لایسنس",
+        "همکار",
+        "وضعیت نشست",
+        "تعداد کل تخفیف",
+        "تخفیف غذا",
+        "تخفیف خودرو",
+        "تخفیف مارکت",
+        "کدهای تخفیف",
+        "خلاصه عناوین",
+        "زمان بررسی",
+    ])
+    for idx, r in enumerate(filtered, start=1):
+        di = r.get("discounts_info") or {}
+        d_list = di.get("discounts") or []
+        codes = " | ".join(d.get("coupon_code", "") for d in d_list if d.get("coupon_code"))
+        titles = " | ".join(
+            f"[{','.join(d.get('category_names') or [])}] {d.get('title', '')}" for d in d_list
+        )
+        writer.writerow([
+            idx,
+            r.get("phone_number", "نامشخص"),
+            r.get("license_key", ""),
+            r.get("partner_name", "-"),
+            di.get("status", "بررسی‌نشده"),
+            safe_int(di.get("total_discounts"), 0),
+            safe_int(di.get("food_count"), 0),
+            safe_int(di.get("cab_count"), 0),
+            safe_int(di.get("market_count"), 0),
+            codes,
+            titles,
+            di.get("checked_at", "-"),
+        ])
+    return output.getvalue().encode("utf-8-sig")
+
+
+def build_discounts_json_bytes(records: list, mode: str = "all", not_found: list = None) -> bytes:
+    filtered = sort_records_by_discounts(filter_records_by_mode(records, mode))
+    payload = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(filtered),
+        "not_found": not_found or [],
+        "records": [
+            {
+                "license_key": r.get("license_key"),
+                "phone_number": r.get("phone_number"),
+                "partner_name": r.get("partner_name"),
+                "partner_code": r.get("partner_code"),
+                "discounts_info": r.get("discounts_info") or {},
+            }
+            for r in filtered
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def build_license_keys_txt(records: list, mode: str = "with_discounts") -> str:
+    filtered = sort_records_by_discounts(filter_records_by_mode(records, mode))
+    keys = [r.get("license_key", "") for r in filtered if r.get("license_key")]
+    return "\n".join(keys) if keys else "موردی یافت نشد."
+
+
+def build_scan_logs_txt(records: list, title: str, not_found: list = None) -> str:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    s = compute_discounts_summary(records)
+    lines = [
+        "=" * 60,
+        f"  فایل لاگ کامل اسکن تخفیف‌های تپسی - {title}",
+        f"  تاریخ: {now_str}",
+        f"  کل: {s['total']} | سالم: {s['ok']} | تخفیف‌دار: {s['with_discounts']} ({s['total_discounts']} کد) | منقضی: {s['expired']} | بلاک 403: {s['blocked']} | خطا: {s['errors']}",
+        "=" * 60,
+        "",
+        "--- جزئیات هر اکانت ---",
+    ]
+    for idx, r in enumerate(records, start=1):
+        di = r.get("discounts_info") or {}
+        lic = r.get("license_key", "-")
+        phone = r.get("phone_number", "نامشخص")
+        st = di.get("status", "-")
+        http_code = di.get("http_status", 0)
+        td = safe_int(di.get("total_discounts"), 0)
+        proxy_used = di.get("proxy_used", "-")
+        err = di.get("error", "")
+        codes = ", ".join(d.get("coupon_code", "") for d in (di.get("discounts") or []) if d.get("coupon_code"))
+        lines.append(
+            f"[{idx}] {phone} | {lic} | status={st} (HTTP {http_code}) | discounts={td} | proxy={proxy_used}"
+            + (f" | codes=[{codes}]" if codes else "")
+            + (f" | err={err}" if err else "")
+        )
+
+    if not_found:
+        lines.append("\n--- موارد یافت‌نشده ---")
+        for nf in not_found:
+            lines.append(f" - {nf}")
+
+    if REQUEST_LOG_BUFFER:
+        lines.append("\n--- آخرین لاگ درخواست‌های شبکه ---")
+        for entry in list(REQUEST_LOG_BUFFER):
+            lines.append(entry)
+    return "\n".join(lines)
+
+
+def get_request_logs_html() -> str:
+    if not REQUEST_LOG_BUFFER:
+        return "📜 هنوز هیچ درخواست شبکه‌ای ثبت نشده است."
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"📜 <b>آخرین لاگ درخواست‌های تپسی ({len(REQUEST_LOG_BUFFER)} مورد)</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for entry in list(REQUEST_LOG_BUFFER)[:25]:
+        lines.append(f"<code>{esc(entry)}</code>")
+    return "\n".join(lines)
+
+
+# ======================== موتور اسکن موازی پرسرعت ========================
+def _flush_redis_batch(db, items: list):
+    if not db or not items:
+        return
+    try:
+        pipe = db.pipeline(transaction=False)
+        for rk, payload in items:
+            pipe.set(rk, payload)
+        pipe.execute()
+    except Exception as e:
+        logger.error(f"Redis pipeline flush error: {e}")
+
+
+async def scan_records_discounts(
+    records: list,
+    progress_callback=None,
+    cancel_event: asyncio.Event = None,
+) -> list:
+    if not records:
+        return []
+
+    db = get_redis()
+    proxy_cfg = get_proxy_config()
+    concurrency = safe_int(proxy_cfg.get("concurrency"), 15)
+    sem = asyncio.Semaphore(concurrency)
+    clients_pool = {}
+
+    total = len(records)
+    done_count = 0
+    with_discounts = 0
+    expired_count = 0
+    blocked_count = 0
+    error_count = 0
+    pending_writes = []
+    last_progress_ts = 0.0
+    updated_records = [None] * total
+
+    async def worker(idx: int, rec: dict):
+        nonlocal done_count, with_discounts, expired_count, blocked_count, error_count, last_progress_ts
+        if cancel_event and cancel_event.is_set():
+            updated_records[idx] = rec
+            return
+
+        async with sem:
+            if cancel_event and cancel_event.is_set():
+                updated_records[idx] = rec
+                return
+
+            di = await inspect_tapsi_account_discounts(
+                rec.get("cookies", ""),
+                rec.get("local_storage", "{}"),
+                proxy_cfg=proxy_cfg,
+                clients_pool=clients_pool,
+            )
+            new_rec = dict(rec)
+            new_rec["discounts_info"] = di
+            updated_records[idx] = new_rec
+
+            st = di.get("status")
+            if st == "ok" and safe_int(di.get("total_discounts"), 0) > 0:
+                with_discounts += 1
+            elif st == "expired":
+                expired_count += 1
+            elif st == "blocked_403":
+                blocked_count += 1
+            elif st != "ok":
+                error_count += 1
+
+            lic = new_rec.get("license_key")
+            if db and lic:
+                pending_writes.append(
+                    (f"{REDIS_PREFIX}{lic}", json.dumps(new_rec, ensure_ascii=False))
+                )
+                if len(pending_writes) >= 25:
+                    batch = pending_writes[:]
+                    pending_writes.clear()
+                    _flush_redis_batch(db, batch)
+
+            done_count += 1
+            now_m = time.monotonic()
+            if progress_callback and (done_count == total or (now_m - last_progress_ts) >= 2.2):
+                last_progress_ts = now_m
+                try:
+                    await progress_callback(
+                        done_count, total, with_discounts, expired_count, blocked_count, error_count
+                    )
+                except Exception:
+                    pass
+
+    try:
+        tasks = [asyncio.create_task(worker(i, r)) for i, r in enumerate(records)]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if db and pending_writes:
+            _flush_redis_batch(db, pending_writes)
+            pending_writes.clear()
+    finally:
+        for client in clients_pool.values():
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+    return [r for r in updated_records if r is not None]
+
+
+# ======================== ذخیره و بازیابی آخرین لیست بررسی‌شده ========================
+def save_last_batch(user_id: int, license_keys: list, not_found: list):
+    db = get_redis()
+    if not db:
+        return
+    try:
+        db.set(
+            f"{LAST_BATCH_PREFIX}{user_id}",
+            json.dumps({"keys": license_keys, "not_found": not_found}, ensure_ascii=False),
+            ex=86400 * 7,
+        )
+    except Exception:
+        pass
+
+
+def load_last_batch_records(user_id: int):
+    db = get_redis()
+    if not db:
+        return [], []
+    raw = db.get(f"{LAST_BATCH_PREFIX}{user_id}")
+    if not raw:
+        return [], []
+    try:
+        data = json.loads(raw)
+        keys = data.get("keys") or []
+        not_found = data.get("not_found") or []
+        records, _ = resolve_records_by_queries(keys)
+        return records, not_found
+    except Exception:
+        return [], []
+
+
+# ======================== بکاپ خودکار کانال و بازیابی دیتابیس (JSON) ========================
+def normalize_chat_id(raw_val):
+    val = str(raw_val or "").strip()
+    if not val:
+        return ""
+    if re.fullmatch(r"-?\d+", val):
+        return int(val)
+    if val.startswith("@"):
+        return val
+    return val
+
+
+def get_backup_config() -> dict:
+    default_cfg = {
+        "channel_id": BACKUP_CHANNEL_ID,
+        "interval_hours": BACKUP_INTERVAL_HOURS,
+        "enabled": bool(BACKUP_CHANNEL_ID),
+        "last_backup_ts": 0.0,
+        "last_backup_at": "-",
+    }
+    db = get_redis()
+    if not db:
+        return default_cfg
+    try:
+        raw = db.get(BACKUP_CONFIG_KEY)
+        if not raw:
+            return default_cfg
+        saved = json.loads(raw)
+        if isinstance(saved, dict):
+            merged = dict(default_cfg)
+            merged.update(saved)
+            if not merged.get("channel_id") and BACKUP_CHANNEL_ID:
+                merged["channel_id"] = BACKUP_CHANNEL_ID
+            try:
+                merged["interval_hours"] = max(1.0, float(merged.get("interval_hours") or 6))
+            except Exception:
+                merged["interval_hours"] = 6.0
+            return merged
+    except Exception as e:
+        logger.error(f"Error loading backup config: {e}")
+    return default_cfg
+
+
+def save_backup_config(cfg: dict):
+    db = get_redis()
+    if not db:
+        return
+    try:
+        db.set(BACKUP_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
+    except Exception as e:
+        logger.error(f"Error saving backup config: {e}")
+
+
+def export_redis_backup_dict() -> dict:
+    """استخراج کل دیتابیس ردیس با ساختار استاندارد {key: {'ttl': int, 'data': str}}."""
+    db = get_redis()
+    if not db:
+        return {}
+    backup_data = {}
+    for key in db.scan_iter("*"):
+        try:
+            if db.type(key) != "string":
+                continue
+            val = db.get(key)
+            if val is None:
+                continue
+            ttl = db.ttl(key)
+            backup_data[key] = {
+                "ttl": ttl if isinstance(ttl, int) and ttl > 0 else 0,
+                "data": val,
+            }
+        except Exception as e:
+            logger.warning(f"Skip key {key} during backup export: {e}")
+    return backup_data
+
+
+def extract_json_text_from_bytes(raw_bytes: bytes, filename: str = "") -> str:
+    """استخراج متن JSON از فایل‌های .json، .zip یا .gz."""
+    fname = (filename or "").lower()
+    if fname.endswith(".zip") or raw_bytes[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            json_names = [n for n in zf.namelist() if n.lower().endswith(".json") and not n.startswith("__MACOSX")]
+            if not json_names:
+                raise ValueError("هیچ فایل .json داخل آرشیو ZIP یافت نشد.")
+            return zf.read(json_names[0]).decode("utf-8", errors="ignore")
+    if fname.endswith(".gz") or raw_bytes[:2] == b"\x1f\x8b":
+        return gzip.decompress(raw_bytes).decode("utf-8", errors="ignore")
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def create_restore_token(ttl_seconds: int = 1800) -> str:
+    now = time.time()
+    for tk in list(RESTORE_TOKENS.keys()):
+        if RESTORE_TOKENS[tk] < now:
+            RESTORE_TOKENS.pop(tk, None)
+    token = secrets.token_urlsafe(24)
+    RESTORE_TOKENS[token] = now + ttl_seconds
+    return token
+
+
+def restore_redis_backup_from_json(raw_text: str) -> dict:
+    """بازیابی بکاپ JSON به ردیس (پشتیبانی از فرمت دامپ ردیس و فرمت لیست لایسنس‌ها)."""
+    db = get_redis()
+    if not db:
+        raise RuntimeError("دیتابیس ردیس متصل نیست.")
+
+    parsed = json.loads(raw_text)
+    restored = 0
+    skipped = 0
+    mode = "unknown"
+
+    if isinstance(parsed, dict):
+        mode = "redis_dump"
+        pipe = db.pipeline()
+        pending = 0
+        for key, item in parsed.items():
+            if not key or not isinstance(key, str):
+                skipped += 1
+                continue
+            ttl = 0
+            if isinstance(item, dict) and "data" in item:
+                data_val = item.get("data")
+                try:
+                    ttl = int(item.get("ttl") or 0)
+                except Exception:
+                    ttl = 0
+            else:
+                data_val = item
+
+            if data_val is None:
+                skipped += 1
+                continue
+
+            val_str = data_val if isinstance(data_val, str) else json.dumps(data_val, ensure_ascii=False)
+            if ttl > 0:
+                pipe.setex(key, ttl, val_str)
+            else:
+                pipe.set(key, val_str)
+            restored += 1
+            pending += 1
+            if pending >= 400:
+                pipe.execute()
+                pipe = db.pipeline()
+                pending = 0
+        if pending > 0:
+            pipe.execute()
+
+    elif isinstance(parsed, list):
+        mode = "license_list"
+        pipe = db.pipeline()
+        pending = 0
+        for item in parsed:
+            if not isinstance(item, dict):
+                skipped += 1
+                continue
+            lic = item.get("license_key")
+            if not lic:
+                skipped += 1
+                continue
+            rk = f"{REDIS_PREFIX}{normalize_license_key(str(lic))}"
+            pipe.set(rk, json.dumps(item, ensure_ascii=False))
+            restored += 1
+            pending += 1
+            if pending >= 400:
+                pipe.execute()
+                pipe = db.pipeline()
+                pending = 0
+        if pending > 0:
+            pipe.execute()
+    else:
+        raise ValueError("ساختار فایل JSON نامعتبر است (باید Object یا List باشد).")
+
+    return {"mode": mode, "restored": restored, "skipped": skipped}
+
+
+async def send_redis_backup_to_chat(bot: Bot, target_chat_id, reason: str = "بکاپ خودکار") -> tuple:
+    """ساخت و ارسال فایل بکاپ کامل ردیس به کانال یا چت مشخص‌شده."""
+    db = get_redis()
+    if not db:
+        return False, "دیتابیس ردیس متصل نیست."
+
+    chat_id = normalize_chat_id(target_chat_id)
+    if not chat_id:
+        return False, "آیدی کانال بکاپ تنظیم نشده است."
+
+    backup_dict = await asyncio.to_thread(export_redis_backup_dict)
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    file_tag = now_dt.strftime("%Y%m%d_%H%M%S")
+
+    lic_count = sum(1 for k in backup_dict if k.startswith(REDIS_PREFIX))
+    partner_count = sum(1 for k in backup_dict if k.startswith(PARTNER_PREFIX))
+
+    payload = json.dumps(backup_dict, ensure_ascii=False).encode("utf-8")
+    if len(payload) > 15 * 1024 * 1024:
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr(f"tapsi_redis_backup_{file_tag}.json", payload)
+        doc = io.BytesIO(zbuf.getvalue())
+        doc.name = f"tapsi_redis_backup_{file_tag}.zip"
+    else:
+        doc = io.BytesIO(payload)
+        doc.name = f"tapsi_redis_backup_{file_tag}.json"
+
+    caption = (
+        "📦 <b>بکاپ کامل دیتابیس تپسی (Redis)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"📌 نوع: <b>{esc(reason)}</b>\n"
+        f"🔑 کل کلیدها: <code>{len(backup_dict)}</code>\n"
+        f"🚕 لایسنس‌ها: <code>{lic_count}</code> | 👥 همکاران: <code>{partner_count}</code>\n"
+        f"🕒 زمان: <code>{esc(now_str)}</code>\n\n"
+        "💡 <i>برای بازیابی، کافیست همین فایل JSON را مستقیماً برای ربات ارسال کنید.</i>"
+    )
+
+    try:
+        await bot.send_document(chat_id=chat_id, document=doc, caption=caption, parse_mode="HTML")
+        return True, f"بکاپ ({len(backup_dict)} کلید) با موفقیت ارسال شد."
+    except Exception as e:
+        logger.error(f"❌ خطا در ارسال بکاپ به {chat_id}: {e}")
+        return False, str(e)
+
+
+async def auto_backup_loop():
+    """حلقه پس‌زمینه ارسال خودکار بکاپ دیتابیس به کانال هر N ساعت (پیش‌فرض ۶ ساعت)."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            cfg = get_backup_config()
+            if cfg.get("enabled") and cfg.get("channel_id") and tg_application:
+                interval_sec = max(3600.0, float(cfg.get("interval_hours") or 6) * 3600.0)
+                last_ts = float(cfg.get("last_backup_ts") or 0.0)
+                now_ts = time.time()
+                if now_ts - last_ts >= interval_sec:
+                    ok, msg = await send_redis_backup_to_chat(
+                        tg_application.bot,
+                        cfg["channel_id"],
+                        reason=f"بکاپ خودکار هر {int(cfg.get('interval_hours', 6))} ساعت",
+                    )
+                    if ok:
+                        cfg["last_backup_ts"] = time.time()
+                        cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        save_backup_config(cfg)
+                        logger.info(f"✅ بکاپ خودکار به کانال {cfg['channel_id']} ارسال شد.")
+                    else:
+                        logger.error(f"❌ خطا در بکاپ خودکار کانال: {msg}")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"❌ خطا در حلقه بکاپ خودکار: {e}")
+        await asyncio.sleep(60)
+
+
+def get_backup_menu_text(cfg: dict) -> str:
+    status = "🟢 فعال" if cfg.get("enabled") else "⚪️ خاموش"
+    ch = cfg.get("channel_id") or "تنظیم نشده"
+    hrs = int(cfg.get("interval_hours") or 6)
+    last_at = cfg.get("last_backup_at") or "-"
+    return (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "📡 <b>تنظیمات بکاپ خودکار کانال و بازیابی</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔄 وضعیت بکاپ خودکار: <b>{status}</b>\n"
+        f"📢 کانال مقصد: <code>{esc(ch)}</code>\n"
+        f"⏱ بازه زمانی: هر <code>{hrs}</code> ساعت\n"
+        f"🕒 آخرین بکاپ موفق: <code>{esc(last_at)}</code>\n\n"
+        "📌 <b>نکات مهم:</b>\n"
+        "• ربات را در کانال مورد نظر <b>ادمین</b> کنید (با دسترسی ارسال پیام).\n"
+        "• می‌توانید آیدی کانال را در متغیر <code>BACKUP_CHANNEL_ID</code> یا از دکمه زیر ثبت کنید.\n"
+        "• برای بازیابی (Restore)، هر فایل بکاپ <code>.json</code> را مستقیماً در چت ربات بفرستید."
+    )
+
+
+def kb_backup_menu(cfg: dict) -> InlineKeyboardMarkup:
+    toggle_txt = "🔴 خاموش کردن بکاپ خودکار" if cfg.get("enabled") else "🟢 روشن کردن بکاپ خودکار"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(toggle_txt, callback_data="tapsi_backup_toggle")],
+        [
+            InlineKeyboardButton("📤 ارسال بکاپ به کانال الان", callback_data="tapsi_backup_send_now"),
+            InlineKeyboardButton("📦 دانلود بکاپ کامل ردیس", callback_data="tapsi_backup_download_redis"),
+        ],
+        [
+            InlineKeyboardButton("📢 تنظیم آیدی کانال", callback_data="tapsi_backup_set_channel_prompt"),
+            InlineKeyboardButton("📥 بازیابی بکاپ (JSON/ZIP)", callback_data="tapsi_restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("🌐 لینک آپلود فایل حجیم (+20MB)", callback_data="tapsi_restore_web_link"),
+        ],
+        [
+            InlineKeyboardButton("⏱ -1 ساعت", callback_data="tapsi_backup_interval_down"),
+            InlineKeyboardButton("⏱ +1 ساعت", callback_data="tapsi_backup_interval_up"),
+        ],
+        [InlineKeyboardButton("🔙 بازگشت به دیتابیس", callback_data="tapsi_menu_database")],
+    ])
+
+
+# ======================== کیبوردهای مرتب و دسته‌بندی‌شده ربات ========================
+def kb_tapsi_admin() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎟 چکر تخفیف‌ها", callback_data="tapsi_menu_discounts"),
+            InlineKeyboardButton("📂 دیتابیس و خروجی‌ها", callback_data="tapsi_menu_database"),
+        ],
+        [
+            InlineKeyboardButton("🛡 تنظیمات پروکسی", callback_data="tapsi_proxy_menu"),
+            InlineKeyboardButton("👥 مدیریت سهمیه و مجوزها", callback_data="tapsi_partners"),
+        ],
+        [
+            InlineKeyboardButton("📊 آمار کلی", callback_data="tapsi_stats"),
+            InlineKeyboardButton("📜 لاگ درخواست‌ها", callback_data="tapsi_view_logs"),
+        ],
+        [
+            InlineKeyboardButton("❓ راهنمای دستورات", callback_data="tapsi_help"),
+        ],
+    ])
+
+
+def kb_discounts_menu(scope: str = "db") -> InlineKeyboardMarkup:
+    prefix = "tapsi_out_batch_" if scope == "batch" else "tapsi_out_db_"
+    rows = []
+    if scope == "db":
+        rows.append([
+            InlineKeyboardButton("⚡ اسکن کل دیتابیس", callback_data="tapsi_scan_all_discounts"),
+            InlineKeyboardButton("📋 چک لیست / فایل", callback_data="tapsi_batch_discounts_prompt"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton("🔄 اسکن مجدد لیست", callback_data="tapsi_batch_rescan_discounts"),
+            InlineKeyboardButton("📋 ارسال لیست جدید", callback_data="tapsi_batch_discounts_prompt"),
+        ])
+
+    rows.extend([
+        [
+            InlineKeyboardButton("👁 نمایش تخفیف‌دارها", callback_data=f"{prefix}inline_with_discounts"),
+            InlineKeyboardButton("🍔 تخفیف غذا", callback_data=f"{prefix}inline_food"),
+        ],
+        [
+            InlineKeyboardButton("🚕 تخفیف سفر", callback_data=f"{prefix}inline_cab"),
+            InlineKeyboardButton("🛒 تخفیف مارکت", callback_data=f"{prefix}inline_market"),
+        ],
+        [
+            InlineKeyboardButton("📄 فایل تخفیف‌دارها (TXT)", callback_data=f"{prefix}txt_with_discounts"),
+            InlineKeyboardButton("🔑 کلیدهای تخفیف‌دار", callback_data=f"{prefix}keys_with_discounts"),
+        ],
+        [
+            InlineKeyboardButton("📊 اکسل (CSV)", callback_data=f"{prefix}csv_all"),
+            InlineKeyboardButton("📦 فایل JSON", callback_data=f"{prefix}json_all"),
+        ],
+        [
+            InlineKeyboardButton("🔙 پنل اصلی", callback_data="tapsi_home"),
+        ],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def kb_database_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📋 لیست لایسنس و شماره", callback_data="tapsi_list_inline"),
+            InlineKeyboardButton("📄 گزارش متنی (TXT)", callback_data="tapsi_export_pairs"),
+        ],
+        [
+            InlineKeyboardButton("📥 فایل کوکی‌ها (TXT)", callback_data="tapsi_extract"),
+            InlineKeyboardButton("🔑 فقط کلیدها", callback_data="tapsi_export_keys"),
+        ],
+        [
+            InlineKeyboardButton("📱 فقط شماره‌ها", callback_data="tapsi_export_phones"),
+            InlineKeyboardButton("📊 اکسل (CSV)", callback_data="tapsi_export_csv"),
+        ],
+        [
+            InlineKeyboardButton("📦 بکاپ کامل ردیس (JSON)", callback_data="tapsi_backup_download_redis"),
+            InlineKeyboardButton("📥 بازیابی بکاپ (JSON)", callback_data="tapsi_restore_prompt"),
+        ],
+        [
+            InlineKeyboardButton("📡 بکاپ خودکار کانال", callback_data="tapsi_backup_menu"),
+            InlineKeyboardButton("🗑 پاک‌سازی دیتابیس", callback_data="tapsi_clear_confirm"),
+        ],
+        [
+            InlineKeyboardButton("🔙 پنل اصلی", callback_data="tapsi_home"),
+        ],
+    ])
+
+
+def kb_proxy_menu(cfg: dict) -> InlineKeyboardMarkup:
+    toggle_txt = "🔴 خاموش کردن" if cfg.get("enabled") else "🟢 روشن کردن"
+    fb_txt = "Fallback: روشن" if cfg.get("fallback_direct") else "Fallback: خاموش"
+    mode = cfg.get("mode", "off")
+    mode_single_txt = "✅ تک‌پروکسی" if mode == "single" else "تک‌پروکسی"
+    mode_rotate_txt = "✅ چرخشی" if mode == "rotate" else "چرخشی"
+
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(toggle_txt, callback_data="tapsi_proxy_toggle"),
+            InlineKeyboardButton("🧪 تست اتصال به تپسی", callback_data="tapsi_proxy_test"),
+        ],
+        [
+            InlineKeyboardButton(mode_single_txt, callback_data="tapsi_proxy_mode_single"),
+            InlineKeyboardButton(mode_rotate_txt, callback_data="tapsi_proxy_mode_rotate"),
+        ],
+        [
+            InlineKeyboardButton("➕ جایگزینی لیست", callback_data="tapsi_proxy_set_prompt"),
+            InlineKeyboardButton("📥 افزودن پروکسی", callback_data="tapsi_proxy_add_prompt"),
+        ],
+        [
+            InlineKeyboardButton("⏱ -1s", callback_data="tapsi_proxy_timeout_down"),
+            InlineKeyboardButton("⏱ +1s", callback_data="tapsi_proxy_timeout_up"),
+            InlineKeyboardButton("⚡ -5", callback_data="tapsi_proxy_conc_down"),
+            InlineKeyboardButton("⚡ +5", callback_data="tapsi_proxy_conc_up"),
+        ],
+        [
+            InlineKeyboardButton(fb_txt, callback_data="tapsi_proxy_toggle_fallback"),
+            InlineKeyboardButton("🗑 پاک‌سازی", callback_data="tapsi_proxy_clear"),
+            InlineKeyboardButton("🔙 پنل اصلی", callback_data="tapsi_home"),
+        ],
+    ])
+
+
+def kb_scan_progress() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⛔ توقف اسکن", callback_data="tapsi_stop_scan")]
+    ])
+
+
+def kb_cancel_input() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ انصراف و بازگشت", callback_data="tapsi_cancel_input")]
+    ])
+
+
+def kb_back_to_main() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔙 بازگشت به پنل مدیریت", callback_data="tapsi_home")]
+    ])
+
+
+def is_admin(user_id: int) -> bool:
+    if not ALLOWED_USER_IDS:
+        return True
+    return user_id in ALLOWED_USER_IDS
+
+
+def get_welcome_text() -> str:
+    db = get_redis()
+    total_licenses = count_tapsi_licenses()
+    partners = fetch_all_partners()
+    active_partners = sum(1 for p in partners if p.get("active", True))
+    proxy_cfg = get_proxy_config()
+    db_badge = "🟢 متصل" if db else "🔴 قطع (متغیر REDIS_URL را بررسی کنید)"
+    p_badge = (
+        f"🟢 فعال ({len(proxy_cfg.get('proxies', []))} پروکسی | {'چرخشی' if proxy_cfg.get('mode') == 'rotate' else 'تک'})"
+        if proxy_cfg.get("enabled")
+        else "⚪️ خاموش"
+    )
+    return (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "🚕 <b>پنل مدیریت حرفه‌ای لایسنس، تخفیف و سهمیه تپسی</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"📡 دیتابیس ردیس: <b>{esc(db_badge)}</b>\n"
+        f"🛡 پروکسی چکر تخفیف: <b>{esc(p_badge)}</b>\n"
+        f"🗄 مجموع لایسنس‌های ثبت‌شده: <code>{total_licenses}</code>\n"
+        f"👥 کدهای اشتراک همکاران: <code>{len(partners)}</code> (فعال: <code>{active_partners}</code>)\n\n"
+        "از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
+    )
+
+
+def get_proxy_menu_text(cfg: dict) -> str:
+    proxies = cfg.get("proxies") or []
+    status_str = "🟢 فعال" if cfg.get("enabled") else "⚪️ خاموش (اتصال مستقیم)"
+    mode_map = {"off": "خاموش", "single": "تک‌پروکسی", "rotate": "چرخشی (Round-Robin)"}
+    fb_str = "فعال" if cfg.get("fallback_direct") else "غیرفعال"
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        "🛡 <b>تنظیمات پروکسی چکر تخفیف تپسی</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"📡 وضعیت: <b>{status_str}</b>",
+        f"🔀 حالت انتخاب: <b>{mode_map.get(cfg.get('mode', 'off'), 'خاموش')}</b>",
+        f"🔢 تعداد پروکسی‌های ذخیره‌شده: <code>{len(proxies)}</code>",
+        f"⏱ تایم‌اوت هر درخواست: <code>{cfg.get('timeout', 8)}</code> ثانیه",
+        f"⚡ تعداد بررسی همزمان: <code>{cfg.get('concurrency', 15)}</code>",
+        f"↩️ اتصال مستقیم در صورت خطا: <b>{fb_str}</b>",
+        f"🕒 آخرین تغییر: <code>{esc(cfg.get('updated_at', '-'))}</code>",
+        "──────────────────────",
+    ]
+    if proxies:
+        lines.append("📋 <b>نمونه پروکسی‌های فعال:</b>")
+        for i, p in enumerate(proxies[:8], start=1):
+            lines.append(f"  {i}. <code>{esc(mask_proxy_url(p))}</code>")
+        if len(proxies) > 8:
+            lines.append(f"  <i>... و {len(proxies) - 8} پروکسی دیگر</i>")
+    else:
+        lines.append("📭 هنوز پروکسی ثبت نشده است.")
+
+    lines.append(
+        "\n💡 <i>سرور تپسی (آروان) معمولاً روی IP خارج خطای 403 می‌دهد؛ استفاده از پروکسی ایران توصیه می‌شود.</i>\n"
+        "<b>فرمت‌های پشتیبانی‌شده:</b>\n"
+        "<code>http://user:pass@ip:port</code> | <code>ip:port:user:pass</code>\n"
+        "<code>socks5://user:pass@ip:port</code> | <code>ip:port</code>"
+    )
+    return "\n".join(lines)
+
+
+# ======================== ارسال خروجی‌ها و اجرای اسکن پس‌زمینه ========================
+async def send_output_file(message, records: list, action_key: str, scope: str = "db", not_found: list = None):
+    now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    prefix = "Batch" if scope == "batch" else "DB"
+
+    if action_key.startswith("inline_"):
+        mode = action_key.replace("inline_", "", 1)
+        html_txt = build_inline_discounts_list_html(records, mode=mode, limit=18)
+        await safe_reply_html(message, html_txt, reply_markup=kb_discounts_menu(scope=scope))
+        return
+
+    if action_key.startswith("txt_"):
+        mode = action_key.replace("txt_", "", 1)
+        content = build_discounts_txt_report(records, mode=mode, title_prefix=f"{prefix}-{mode}", not_found=not_found)
+        doc = io.BytesIO(content.encode("utf-8"))
+        doc.name = f"Tapsi_{prefix}_Discounts_{mode}_{now_tag}.txt"
+        await message.reply_document(
+            doc,
+            caption=f"📄 <b>گزارش متنی تخفیف‌های تپسی ({esc(mode)})</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if action_key.startswith("keys_"):
+        mode = action_key.replace("keys_", "", 1)
+        content = build_license_keys_txt(records, mode=mode)
+        doc = io.BytesIO(content.encode("utf-8"))
+        doc.name = f"Tapsi_{prefix}_Keys_{mode}_{now_tag}.txt"
+        await message.reply_document(
+            doc,
+            caption=f"🔑 <b>کلیدهای لایسنس فیلترشده ({esc(mode)})</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if action_key.startswith("csv_"):
+        mode = action_key.replace("csv_", "", 1)
+        csv_bytes = build_discounts_csv_bytes(records, mode=mode)
+        doc = io.BytesIO(csv_bytes)
+        doc.name = f"Tapsi_{prefix}_Discounts_{mode}_{now_tag}.csv"
+        await message.reply_document(
+            doc,
+            caption="📊 <b>خروجی اکسل (CSV) گزارش تخفیف‌های تپسی</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if action_key.startswith("json_"):
+        mode = action_key.replace("json_", "", 1)
+        js_bytes = build_discounts_json_bytes(records, mode=mode, not_found=not_found)
+        doc = io.BytesIO(js_bytes)
+        doc.name = f"Tapsi_{prefix}_Discounts_{mode}_{now_tag}.json"
+        await message.reply_document(
+            doc,
+            caption="📦 <b>خروجی JSON گزارش تخفیف‌های تپسی</b>",
+            parse_mode="HTML",
+        )
+
+
+async def execute_batch_check(message, user_id: int, raw_text: str):
+    if user_id in ACTIVE_SCANS and not ACTIVE_SCANS[user_id]["task"].done():
+        await safe_reply_html(
+            message,
+            "⏳ یک اسکن فعال در حال اجراست. برای توقف از <code>/stop_scan</code> استفاده کنید.",
+            reply_markup=kb_scan_progress(),
+        )
+        return
+
+    queries = extract_queries_from_input(raw_text)
+    if not queries:
+        await safe_reply_html(
+            message,
+            "⚠️ هیچ کلید لایسنس، شماره موبایل یا کد همکاری در ورودی یافت نشد.",
+            reply_markup=kb_discounts_menu("db"),
+        )
+        return
+
+    matched, not_found = resolve_records_by_queries(queries)
+    if not matched:
+        await safe_reply_html(
+            message,
+            f"❌ هیچ‌کدام از <code>{len(queries)}</code> مورد ارسالی در دیتابیس یافت نشد.",
+            reply_markup=kb_discounts_menu("db"),
+        )
+        return
+
+    proxy_cfg = get_proxy_config()
+    p_info = (
+        f"پروکسی ({len(proxy_cfg.get('proxies', []))} مورد)"
+        if proxy_cfg.get("enabled")
+        else "اتصال مستقیم"
+    )
+    status_msg = await safe_reply_html(
+        message,
+        f"⏳ <b>اسکن تخفیف‌های لیست آغاز شد...</b>\n\n"
+        f"📊 پیشرفت: <code>0/{len(matched)}</code> (0%)\n"
+        f"🛡 مسیر اتصال: <b>{esc(p_info)}</b>\n"
+        f"⚡ همزمانی: <code>{proxy_cfg.get('concurrency', 15)}</code>",
+        reply_markup=kb_scan_progress(),
+    )
+
+    cancel_event = asyncio.Event()
+
+    async def on_progress(done, total, with_d, exp_c, blk_c, err_c):
+        pct = int((done / total) * 100) if total else 100
+        text = (
+            f"⏳ <b>اسکن تخفیف‌های لیست در حال انجام است...</b>\n\n"
+            f"📊 پیشرفت: <code>{done}/{total}</code> ({pct}%)\n"
+            f"🎁 تخفیف‌دار: <code>{with_d}</code> | 🔴 منقضی: <code>{exp_c}</code> | 🟠 ۴۰۳: <code>{blk_c}</code> | ⚠️ خطا: <code>{err_c}</code>\n"
+            f"🛡 مسیر: <b>{esc(p_info)}</b>"
+        )
+        try:
+            await status_msg.edit_text(text, reply_markup=kb_scan_progress(), parse_mode="HTML")
+        except Exception:
+            pass
+
+    async def runner():
+        t0 = time.monotonic()
+        try:
+            updated = await scan_records_discounts(
+                matched, progress_callback=on_progress, cancel_event=cancel_event
+            )
+            save_last_batch(user_id, [r.get("license_key") for r in updated if r.get("license_key")], not_found)
+            elapsed = round(time.monotonic() - t0, 1)
+            heading = (
+                f"نتیجه اسکن لیست ({elapsed} ثانیه)"
+                if not cancel_event.is_set()
+                else f"اسکن لیست متوقف شد ({elapsed} ثانیه)"
+            )
+            summary_html = build_summary_html(updated, heading, not_found=not_found)
+            try:
+                await status_msg.edit_text(summary_html, reply_markup=kb_discounts_menu("batch"), parse_mode="HTML")
+            except Exception:
+                await safe_reply_html(message, summary_html, reply_markup=kb_discounts_menu("batch"))
+
+            # ارسال خودکار فایل لاگ کامل پایان عملیات
+            now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+            log_txt = build_scan_logs_txt(updated, title="اسکن لیست", not_found=not_found)
+            doc = io.BytesIO(log_txt.encode("utf-8"))
+            doc.name = f"Tapsi_Batch_Logs_{now_tag}.txt"
+            await message.reply_document(
+                doc,
+                caption=f"📜 <b>فایل لاگ کامل اسکن لیست ({len(updated)} اکانت در {elapsed} ثانیه)</b>",
+                parse_mode="HTML",
+            )
+        finally:
+            ACTIVE_SCANS.pop(user_id, None)
+
+    task = asyncio.create_task(runner())
+    ACTIVE_SCANS[user_id] = {"cancel": cancel_event, "task": task, "started_at": time.monotonic()}
+
+
+async def start_background_db_scan(message, user_id: int, records: list):
+    if user_id in ACTIVE_SCANS and not ACTIVE_SCANS[user_id]["task"].done():
+        await safe_reply_html(
+            message,
+            "⏳ یک اسکن فعال در حال اجراست. برای توقف از دکمه زیر یا <code>/stop_scan</code> استفاده کنید.",
+            reply_markup=kb_scan_progress(),
+        )
+        return
+
+    proxy_cfg = get_proxy_config()
+    p_info = (
+        f"پروکسی ({len(proxy_cfg.get('proxies', []))} مورد)"
+        if proxy_cfg.get("enabled")
+        else "اتصال مستقیم"
+    )
+    status_msg = await safe_reply_html(
+        message,
+        f"⏳ <b>اسکن آنلاین کل دیتابیس تپسی آغاز شد...</b>\n\n"
+        f"📊 پیشرفت: <code>0/{len(records)}</code> (0%)\n"
+        f"🛡 مسیر اتصال: <b>{esc(p_info)}</b>\n"
+        f"⚡ همزمانی: <code>{proxy_cfg.get('concurrency', 15)}</code>",
+        reply_markup=kb_scan_progress(),
+    )
+
+    cancel_event = asyncio.Event()
+
+    async def on_progress(done, total, with_d, exp_c, blk_c, err_c):
+        pct = int((done / total) * 100) if total else 100
+        text = (
+            f"⏳ <b>اسکن آنلاین دیتابیس در حال انجام است...</b>\n\n"
+            f"📊 پیشرفت: <code>{done}/{total}</code> ({pct}%)\n"
+            f"🎁 تخفیف‌دار: <code>{with_d}</code> | 🔴 منقضی: <code>{exp_c}</code> | 🟠 ۴۰۳: <code>{blk_c}</code> | ⚠️ خطا: <code>{err_c}</code>\n"
+            f"🛡 مسیر: <b>{esc(p_info)}</b>"
+        )
+        try:
+            await status_msg.edit_text(text, reply_markup=kb_scan_progress(), parse_mode="HTML")
+        except Exception:
+            pass
+
+    async def runner():
+        t0 = time.monotonic()
+        try:
+            updated = await scan_records_discounts(
+                records, progress_callback=on_progress, cancel_event=cancel_event
+            )
+            elapsed = round(time.monotonic() - t0, 1)
+            heading = (
+                f"گزارش کامل اسکن دیتابیس ({elapsed} ثانیه)"
+                if not cancel_event.is_set()
+                else f"اسکن دیتابیس متوقف شد ({elapsed} ثانیه)"
+            )
+            summary_html = build_summary_html(updated, heading)
+            try:
+                await status_msg.edit_text(summary_html, reply_markup=kb_discounts_menu("db"), parse_mode="HTML")
+            except Exception:
+                await safe_reply_html(message, summary_html, reply_markup=kb_discounts_menu("db"))
+
+            # ارسال خودکار فایل لاگ کامل پایان عملیات
+            now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+            log_txt = build_scan_logs_txt(updated, title="اسکن کل دیتابیس")
+            doc = io.BytesIO(log_txt.encode("utf-8"))
+            doc.name = f"Tapsi_DB_Logs_{now_tag}.txt"
+            await message.reply_document(
+                doc,
+                caption=f"📜 <b>فایل لاگ کامل اسکن دیتابیس ({len(updated)} اکانت در {elapsed} ثانیه)</b>",
+                parse_mode="HTML",
+            )
+        finally:
+            ACTIVE_SCANS.pop(user_id, None)
+
+    task = asyncio.create_task(runner())
+    ACTIVE_SCANS[user_id] = {"cancel": cancel_event, "task": task, "started_at": time.monotonic()}
+
+
+# ======================== هندلرهای دستورات تلگرام ========================
+async def start_tapsi_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user:
+        return
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        await safe_reply_html(
+            update.effective_message,
+            f"⛔️ شما دسترسی ادمین ندارید.\nآیدی عددی شما جهت ثبت در <code>ALLOWED_USER_IDS</code>:\n<code>{uid}</code>",
+        )
+        return
+    context.user_data.pop("awaiting_input", None)
+    await safe_reply_html(update.effective_message, get_welcome_text(), reply_markup=kb_tapsi_admin())
+
+
+async def proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    cfg = get_proxy_config()
+    await safe_reply_html(update.effective_message, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+
+
+async def set_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    raw_input = " ".join(context.args) if context.args else ""
+    proxies = extract_proxies_from_text(raw_input)
+    if not proxies:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ فرمت پروکسی معتبر نیست.\nمثال:\n<code>/set_proxy http://user:pass@ip:port</code>",
+        )
+        return
+    cfg = get_proxy_config()
+    cfg["proxies"] = proxies
+    cfg["enabled"] = True
+    cfg["mode"] = "rotate" if len(proxies) > 1 else "single"
+    save_proxy_config(cfg)
+    await safe_reply_html(
+        update.effective_message,
+        f"✅ <b>{len(proxies)}</b> پروکسی ذخیره و فعال شد.\n\n" + get_proxy_menu_text(cfg),
+        reply_markup=kb_proxy_menu(cfg),
+    )
+
+
+async def proxy_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    cfg = get_proxy_config()
+    cfg["enabled"] = False
+    save_proxy_config(cfg)
+    await safe_reply_html(
+        update.effective_message,
+        "⚪️ پروکسی خاموش شد (اتصال مستقیم فعال است).",
+        reply_markup=kb_proxy_menu(cfg),
+    )
+
+
+async def run_proxy_test(message):
+    cfg = get_proxy_config()
+    timeout = safe_int(cfg.get("timeout"), 8)
+    proxies = cfg.get("proxies") or []
+    wait_msg = await safe_reply_html(message, "🧪 در حال تست اتصال به سرور تپسی...")
+
+    if cfg.get("enabled") and proxies:
+        targets = proxies[:5]
+        results = await asyncio.gather(*[_async_test_proxy(p, timeout=timeout) for p in targets])
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"🧪 <b>نتیجه تست اتصال به تپسی ({len(targets)} پروکسی اول)</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+        ]
+        for i, res in enumerate(results, start=1):
+            badge = "🟢 سالم" if res["ok"] else "🔴 ناموفق"
+            lines.append(
+                f"{i}. {badge} | <code>{esc(res['proxy'])}</code> | HTTP <code>{res['status']}</code> ({res['latency_ms']}ms)"
+                + (f"\n   └ <i>{esc(res['error'][:65])}</i>" if res["error"] else "")
+            )
+    else:
+        res = await _async_test_proxy("", timeout=timeout)
+        badge = "🟢 سالم" if res["ok"] else "🔴 ناموفق"
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "🧪 <b>نتیجه تست اتصال مستقیم به تپسی</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"وضعیت: <b>{badge}</b> | HTTP <code>{res['status']}</code> ({res['latency_ms']}ms)",
+        ]
+        if res["error"]:
+            lines.append(f"خطا: <code>{esc(res['error'])}</code>")
+
+    try:
+        await wait_msg.edit_text("\n".join(lines), reply_markup=kb_proxy_menu(cfg), parse_mode="HTML")
+    except Exception:
+        await safe_reply_html(message, "\n".join(lines), reply_markup=kb_proxy_menu(cfg))
+
+
+async def test_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    await run_proxy_test(update.effective_message)
+
+
+async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    await safe_reply_html(update.effective_message, get_request_logs_html(), reply_markup=kb_back_to_main())
+
+
+async def stop_scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    uid = update.effective_user.id
+    info = ACTIVE_SCANS.get(uid)
+    if info and not info["task"].done():
+        info["cancel"].set()
+        await safe_reply_html(update.effective_message, "⛔ درخواست توقف اسکن ارسال شد. تا لحظاتی دیگر گزارش و لاگ ارسال می‌شود.")
+    else:
+        await safe_reply_html(update.effective_message, "ℹ️ در حال حاضر هیچ اسکن فعالی در حال اجرا نیست.")
+
+
+async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """بررسی آنلاین تخفیف یک یا چند لایسنس/شماره: /check TAPSI-XXXX-XXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای بررسی تخفیف:</b>\n"
+            "<code>/check TAPSI-XXXX-XXXX</code>\n"
+            "<code>/check 09123456789</code>\n"
+            "<i>برای بررسی دسته‌جمعی می‌توانید چند لایسنس یا فایل TXT بفرستید.</i>",
+        )
+        return
+
+    raw_text = " ".join(context.args)
+    queries = extract_queries_from_input(raw_text)
+    if len(queries) > 1:
+        await execute_batch_check(update.effective_message, update.effective_user.id, raw_text)
+        return
+
+    matched, _ = resolve_records_by_queries(queries)
+    if not matched:
+        await safe_reply_html(update.effective_message, f"❌ هیچ رکوردی برای <code>{esc(queries[0])}</code> یافت نشد.")
+        return
+
+    if len(matched) > 1:
+        await execute_batch_check(update.effective_message, update.effective_user.id, raw_text)
+        return
+
+    rec = matched[0]
+    wait_msg = await safe_reply_html(
+        update.effective_message,
+        f"⏳ در حال بررسی آنلاین تخفیف‌های <code>{esc(rec.get('phone_number', '-'))}</code> ...",
+    )
+    di = await inspect_tapsi_account_discounts(rec.get("cookies", ""), rec.get("local_storage", "{}"))
+    rec["discounts_info"] = di
+    db = get_redis()
+    if db and rec.get("license_key"):
+        db.set(f"{REDIS_PREFIX}{rec['license_key']}", json.dumps(rec, ensure_ascii=False))
+    text = format_single_account_discounts_html(rec)
+    try:
+        await wait_msg.edit_text(text, reply_markup=kb_discounts_menu("db"), parse_mode="HTML")
+    except Exception:
+        await safe_reply_html(update.effective_message, text, reply_markup=kb_discounts_menu("db"))
+
+
+async def check_all_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    records = await asyncio.to_thread(fetch_all_tapsi_records, True)
+    if not records:
+        await safe_reply_html(update.effective_message, "⚠️ دیتابیس خالی است!")
+        return
+    await start_background_db_scan(update.effective_message, update.effective_user.id, records)
+
+
+async def add_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ساخت کد اشتراک با محدودیت تعداد لایسنس برای همکار: /add_user Ali 50"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if not db:
+        await safe_reply_html(update.effective_message, "❌ دیتابیس ردیس متصل نیست!")
+        return
+
+    if len(context.args) < 2:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای اعطای مجوز و ساخت کد اشتراک:</b>\n\n"
+            "<code>/add_user نام_کاربر تعداد_مجاز</code>\n\n"
+            "📌 <b>مثال (سهمیه ۵۰ لایسنس برای علی):</b>\n"
+            "<code>/add_user Ali 50</code>",
+        )
+        return
+
+    name = context.args[0].strip()
+    try:
+        limit = int(context.args[1].strip())
+        if limit <= 0:
+            raise ValueError()
+    except ValueError:
+        await safe_reply_html(update.effective_message, "⚠️ تعداد مجاز باید یک عدد صحیح مثبت باشد.")
+        return
+
+    code = generate_partner_code()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    partner_data = {
+        "code": code,
+        "name": name,
+        "limit": limit,
+        "used": 0,
+        "active": True,
+        "created_at": now_str,
+    }
+    db.set(f"{PARTNER_PREFIX}{code}", json.dumps(partner_data, ensure_ascii=False))
+
+    msg = (
+        "✅ <b>کد اشتراک و مجوز تپسی با موفقیت صادر شد!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 نام کاربر: <code>{esc(name)}</code>\n"
+        f"🔑 کد اشتراک: <code>{esc(code)}</code>\n"
+        f"🎯 سقف مجاز ساخت لایسنس: <code>{limit}</code> عدد\n"
+        f"📊 مصرف شده: <code>0 / {limit}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "💡 بدون وارد کردن این کد در اپلیکیشن HyperLink، امکان صدور هیچ لایسنسی وجود ندارد."
+    )
+    await safe_reply_html(update.effective_message, msg)
+
+
+async def set_limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تغییر یا شارژ سقف مجاز یک کد اشتراک: /set_limit SUB-XXXXXX 100"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if len(context.args) < 2:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای تغییر سقف سهمیه:</b>\n<code>/set_limit SUB-XXXXXX 100</code>",
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    try:
+        new_limit = int(context.args[1].strip())
+        if new_limit < 0:
+            raise ValueError()
+    except ValueError:
+        await safe_reply_html(update.effective_message, "⚠️ سقف جدید باید یک عدد صحیح باشد.")
+        return
+
+    rk, pdata = get_partner_record(code)
+    if not rk or not pdata:
+        await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
+        return
+
+    pdata["limit"] = new_limit
+    pdata["active"] = True
+    db.set(rk, json.dumps(pdata, ensure_ascii=False))
+    rem = max(0, new_limit - int(pdata.get("used", 0)))
+    await safe_reply_html(
+        update.effective_message,
+        f"✅ سقف مجاز کاربر <code>{esc(pdata.get('name'))}</code> (<code>{esc(code)}</code>) به <code>{new_limit}</code> لایسنس تغییر یافت.\n"
+        f"📊 وضعیت فعلی: <code>{pdata.get('used', 0)} / {new_limit}</code> (باقی‌مانده: <code>{rem}</code>)",
+    )
+
+
+async def reset_used_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """صفر کردن شمارنده مصرف یک کد اشتراک: /reset_used SUB-XXXXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای ریست مصرف همکار:</b>\n<code>/reset_used SUB-XXXXXX</code>",
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    rk, pdata = get_partner_record(code)
+    if not rk or not pdata:
+        await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
+        return
+
+    pdata["used"] = 0
+    pdata["active"] = True
+    db.set(rk, json.dumps(pdata, ensure_ascii=False))
+    await safe_reply_html(
+        update.effective_message,
+        f"🔄 شمارنده مصرف <code>{esc(pdata.get('name'))}</code> (<code>{esc(code)}</code>) صفر شد.\n"
+        f"📊 سهمیه فعلی: <code>0 / {pdata.get('limit', 0)}</code>",
+    )
+
+
+async def block_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """مسدود کردن کد اشتراک همکار: /block_user SUB-XXXXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای مسدودسازی کد اشتراک:</b>\n<code>/block_user SUB-XXXXXX</code>",
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    rk, pdata = get_partner_record(code)
+    if not rk or not pdata:
+        await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
+        return
+
+    pdata["active"] = False
+    db.set(rk, json.dumps(pdata, ensure_ascii=False))
+    await safe_reply_html(
+        update.effective_message,
+        f"🚫 دسترسی کد اشتراک <code>{esc(code)}</code> متعلق به <code>{esc(pdata.get('name'))}</code> مسدود شد.\n"
+        f"برای فعال‌سازی مجدد: <code>/unblock_user {esc(code)}</code>",
+    )
+
+
+async def unblock_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """رفع مسدودیت کد اشتراک همکار: /unblock_user SUB-XXXXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای فعال‌سازی مجدد کد اشتراک:</b>\n<code>/unblock_user SUB-XXXXXX</code>",
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    rk, pdata = get_partner_record(code)
+    if not rk or not pdata:
+        await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
+        return
+
+    pdata["active"] = True
+    db.set(rk, json.dumps(pdata, ensure_ascii=False))
+    await safe_reply_html(
+        update.effective_message,
+        f"🟢 دسترسی کد اشتراک <code>{esc(code)}</code> متعلق به <code>{esc(pdata.get('name'))}</code> مجدداً فعال شد.\n"
+        f"📊 وضعیت سهمیه: <code>{pdata.get('used', 0)} / {pdata.get('limit', 0)}</code>",
+    )
+
+
+async def del_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """حذف کامل یک کد اشتراک همکار: /del_user SUB-XXXXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+
+    db = get_redis()
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای حذف کد اشتراک:</b>\n<code>/del_user SUB-XXXXXX</code>",
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    rk, pdata = get_partner_record(code)
+    if rk and db and db.delete(rk):
+        await safe_reply_html(
+            update.effective_message,
+            f"🗑 کد اشتراک <code>{esc(code)}</code> ({esc(pdata.get('name', '-'))}) به‌صورت کامل حذف شد.",
+        )
+    else:
+        await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
+
+
+async def get_license_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """جستجوی لایسنس، شماره موبایل یا کد همکار: /get TAPSI-XXXX-XXXX"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای جستجو:</b>\n"
+            "<code>/get TAPSI-XXXX-XXXX</code>\n"
+            "<code>/get 09123456789</code>\n"
+            "<code>/get SUB-XXXXXX</code>",
+        )
+        return
+
+    query_str = context.args[0].strip()
+    norm_q_phone = normalize_iran_phone(query_str)
+    records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+    matched_light = [
+        r
+        for r in records
+        if r.get("license_key", "").lower() == query_str.lower()
+        or r.get("phone_number", "") == query_str
+        or (norm_q_phone and r.get("phone_number", "") == norm_q_phone)
+        or r.get("partner_code", "").lower() == query_str.lower()
+    ]
+
+    if not matched_light:
+        await safe_reply_html(update.effective_message, f"❌ هیچ رکوردی برای <code>{esc(query_str)}</code> یافت نشد.")
+        return
+
+    matched = []
+    for lm in matched_light[:5]:
+        _, full_raw = find_redis_key_for_license(lm.get("license_key", ""))
+        full_obj = _safe_parse_json_dict(full_raw) if full_raw else None
+        matched.append(full_obj if full_obj else lm)
+
+    for item in matched:
+        lic = item.get("license_key", "-")
+        phone = item.get("phone_number", "نامشخص")
+        created = item.get("created_at", "-")
+        partner_name = item.get("partner_name", "نامشخص")
+        partner_code = item.get("partner_code", "-")
+        di = item.get("discounts_info") or {}
+        td = safe_int(di.get("total_discounts"), 0)
+
+        payload_bytes = json.dumps(item, ensure_ascii=False, indent=2).encode("utf-8")
+        doc = io.BytesIO(payload_bytes)
+        doc.name = f"{lic}_{phone}.json"
+        caption = (
+            "🔍 <b>اطلاعات لایسنس تپسی یافت‌شده:</b>\n\n"
+            f"🔑 لایسنس: <code>{esc(lic)}</code>\n"
+            f"📱 شماره: <code>{esc(phone)}</code>\n"
+            f"👤 سازنده: <code>{esc(partner_name)}</code> (<code>{esc(partner_code)}</code>)\n"
+            f"🎁 تخفیف‌های ذخیره‌شده: <code>{td}</code>\n"
+            f"⏰ زمان ثبت: <code>{esc(created)}</code>\n"
+            f"🎟 بررسی آنلاین: <code>/check {esc(lic)}</code>\n"
+            f"🗑 حذف سریع: <code>/delete {esc(lic)}</code>"
+        )
+        await update.effective_message.reply_document(doc, caption=caption, parse_mode="HTML")
+
+
+async def delete_tapsi_license(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای حذف لایسنس:</b>\n<code>/delete TAPSI-XXXX-XXXX</code>",
+        )
+        return
+
+    target = context.args[0].strip()
+    db = get_redis()
+    rk, _ = find_redis_key_for_license(target)
+    if rk and db and db.delete(rk):
+        await safe_reply_html(update.effective_message, f"✅ لایسنس <code>{esc(target)}</code> با موفقیت از دیتابیس حذف شد.")
+    else:
+        await safe_reply_html(update.effective_message, f"⚠️ لایسنس <code>{esc(target)}</code> در دیتابیس یافت نشد.")
+
+
+async def backup_now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ارسال دستی بکاپ کامل ردیس به کانال تنظیم‌شده و چت فعلی: /backup"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    cfg = get_backup_config()
+    target_ch = cfg.get("channel_id")
+    if target_ch:
+        await safe_reply_html(update.effective_message, "⏳ در حال ارسال بکاپ کامل دیتابیس به کانال...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, target_ch, reason="بکاپ دستی (/backup)")
+        if ok:
+            cfg["last_backup_ts"] = time.time()
+            cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_backup_config(cfg)
+            await safe_reply_html(update.effective_message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(target_ch)}</code>")
+        else:
+            await safe_reply_html(update.effective_message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
+    else:
+        await safe_reply_html(update.effective_message, "⏳ کانال بکاپ تنظیم نشده است؛ فایل بکاپ کامل در همین چت ارسال می‌شود...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, update.effective_chat.id, reason="بکاپ دستی (/backup)")
+        if not ok:
+            await safe_reply_html(update.effective_message, f"❌ خطا در ساخت بکاپ:\n<code>{esc(msg)}</code>")
+
+
+async def set_backup_channel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تنظیم آیدی کانال بکاپ خودکار: /set_backup_channel -1001234567890"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ <b>راهنمای تنظیم کانال بکاپ:</b>\n"
+            "<code>/set_backup_channel -1001234567890</code>\n"
+            "یا <code>/set_backup_channel @channel_username</code>",
+        )
+        return
+    ch_id = context.args[0].strip()
+    cfg = get_backup_config()
+    cfg["channel_id"] = ch_id
+    cfg["enabled"] = True
+    save_backup_config(cfg)
+    await safe_reply_html(
+        update.effective_message,
+        f"✅ کانال بکاپ خودکار روی <code>{esc(ch_id)}</code> تنظیم و فعال شد (هر <code>{int(cfg.get('interval_hours', 6))}</code> ساعت).",
+        reply_markup=kb_backup_menu(cfg),
+    )
+
+
+async def restore_link_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ساخت لینک امن وب برای آپلود و بازیابی فایل‌های بکاپ حجیم بالای ۲۰ مگابایت."""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    token = create_restore_token(1800)
+    if PUBLIC_BASE_URL:
+        url = f"{PUBLIC_BASE_URL}/restore?token={token}"
+        msg = (
+            "🌐 <b>لینک امن بازیابی فایل حجیم (بدون محدودیت ۲۰ مگابایت تلگرام)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🔗 <a href=\"{esc(url)}\">باز کردن صفحه آپلود بکاپ</a>\n"
+            f"<code>{esc(url)}</code>\n\n"
+            "⏱ اعتبار لینک: <b>۳۰ دقیقه</b>\n"
+            "📦 فرمت‌های مجاز: <code>.json</code>، <code>.zip</code>، <code>.gz</code>"
+        )
+    else:
+        msg = (
+            "🌐 <b>توکن امن بازیابی فایل حجیم ساخته شد:</b>\n\n"
+            f"🔑 مسیر صفحه: <code>/restore?token={esc(token)}</code>\n\n"
+            "💡 آدرس سرویس خود در Render/Railway را ابتدای این مسیر قرار دهید و در مرورگر باز کنید."
+        )
+    await safe_reply_html(update.effective_message, msg)
+
+
+# ======================== هندلرهای دریافت متن و فایل (لیست لایسنس یا لیست پروکسی) ========================
+async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    state = context.user_data.get("awaiting_input")
+    if not state:
+        return
+
+    text = update.effective_message.text or ""
+    context.user_data.pop("awaiting_input", None)
+
+    if state in ("proxy_set", "proxy_add"):
+        proxies = extract_proxies_from_text(text)
+        if not proxies:
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ هیچ پروکسی معتبری در متن یافت نشد.",
+                reply_markup=kb_proxy_menu(get_proxy_config()),
+            )
+            return
+        cfg = get_proxy_config()
+        if state == "proxy_set":
+            cfg["proxies"] = proxies
+        else:
+            existing = cfg.get("proxies") or []
+            seen = set(existing)
+            for p in proxies:
+                if p not in seen:
+                    existing.append(p)
+                    seen.add(p)
+            cfg["proxies"] = existing
+        cfg["enabled"] = True
+        cfg["mode"] = "rotate" if len(cfg["proxies"]) > 1 else "single"
+        save_proxy_config(cfg)
+        await safe_reply_html(
+            update.effective_message,
+            f"✅ <b>{len(proxies)}</b> پروکسی ثبت شد. مجموع پروکسی‌های فعال: <code>{len(cfg['proxies'])}</code>",
+            reply_markup=kb_proxy_menu(cfg),
+        )
+        return
+
+    if state == "batch_discounts":
+        await execute_batch_check(update.effective_message, update.effective_user.id, text)
+        return
+
+    if state == "backup_set_channel":
+        ch_raw = text.strip().split()[0] if text.strip() else ""
+        if not ch_raw:
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ آیدی کانال نامعتبر است.",
+                reply_markup=kb_backup_menu(get_backup_config()),
+            )
+            return
+        cfg = get_backup_config()
+        cfg["channel_id"] = ch_raw
+        cfg["enabled"] = True
+        save_backup_config(cfg)
+        await safe_reply_html(
+            update.effective_message,
+            f"✅ کانال بکاپ خودکار روی <code>{esc(ch_raw)}</code> ذخیره و فعال شد.",
+            reply_markup=kb_backup_menu(cfg),
+        )
+
+
+async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    doc = update.effective_message.document
+    if not doc:
+        return
+
+    state = context.user_data.get("awaiting_input")
+    if not state:
+        fname = (doc.file_name or "").lower()
+        if fname.endswith((".json", ".zip", ".gz")):
+            state = "restore_backup"
+        elif "proxy" in fname or "proxies" in fname:
+            state = "proxy_set"
+        elif fname.endswith(".txt") or fname.endswith(".csv"):
+            state = "batch_discounts"
+        else:
+            return
+
+    context.user_data.pop("awaiting_input", None)
+    try:
+        tg_file = await doc.get_file()
+        bio = io.BytesIO()
+        await tg_file.download_to_memory(bio)
+        raw_bytes = bio.getvalue()
+        if state == "restore_backup":
+            raw_text = extract_json_text_from_bytes(raw_bytes, doc.file_name or "")
+        else:
+            raw_text = raw_bytes.decode("utf-8", errors="ignore")
+    except Exception as e:
+        err_str = str(e)
+        if "too big" in err_str.lower():
+            token = create_restore_token(1800)
+            link_line = (
+                f"\n🔗 لینک مستقیم آپلود (اعتبار ۳۰ دقیقه):\n<code>{esc(PUBLIC_BASE_URL)}/restore?token={esc(token)}</code>"
+                if PUBLIC_BASE_URL
+                else f"\n🔑 مسیر صفحه آپلود روی دامنه سرور شما:\n<code>/restore?token={esc(token)}</code>"
+            )
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ <b>حجم فایل از محدودیت ۲۰ مگابایت تلگرام بیشتر است!</b>\n\n"
+                "دو راه ساده برای بازیابی این فایل دارید:\n"
+                "1️⃣ فایل <code>.json</code> را به <code>.zip</code> فشرده کنید (حجمش حدود ۱۰ برابر کمتر می‌شود) و همینجا بفرستید.\n"
+                "2️⃣ یا از طریق صفحه وب زیر فایل را مستقیم و بدون محدودیت حجم آپلود کنید:"
+                f"{link_line}",
+                reply_markup=kb_backup_menu(get_backup_config()),
+            )
+        else:
+            await safe_reply_html(update.effective_message, f"❌ خطا در خواندن فایل: <code>{esc(err_str)}</code>")
+        return
+
+    if state in ("proxy_set", "proxy_add"):
+        proxies = extract_proxies_from_text(raw_text)
+        if not proxies:
+            await safe_reply_html(
+                update.effective_message,
+                "⚠️ هیچ پروکسی معتبری در فایل یافت نشد.",
+                reply_markup=kb_proxy_menu(get_proxy_config()),
+            )
+            return
+        cfg = get_proxy_config()
+        if state == "proxy_set":
+            cfg["proxies"] = proxies
+        else:
+            existing = cfg.get("proxies") or []
+            seen = set(existing)
+            for p in proxies:
+                if p not in seen:
+                    existing.append(p)
+                    seen.add(p)
+            cfg["proxies"] = existing
+        cfg["enabled"] = True
+        cfg["mode"] = "rotate" if len(cfg["proxies"]) > 1 else "single"
+        save_proxy_config(cfg)
+        await safe_reply_html(
+            update.effective_message,
+            f"✅ <b>{len(proxies)}</b> پروکسی از فایل ذخیره شد.\n📦 مجموع پروکسی‌های فعال: <code>{len(cfg['proxies'])}</code>",
+            reply_markup=kb_proxy_menu(cfg),
+        )
+        return
+
+    if state == "batch_discounts":
+        await execute_batch_check(update.effective_message, update.effective_user.id, raw_text)
+        return
+
+    if state == "restore_backup":
+        status_msg = await safe_reply_html(
+            update.effective_message,
+            "⏳ <b>در حال بررسی و بازیابی فایل بکاپ به دیتابیس ردیس...</b>",
+        )
+        try:
+            res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
+            total_lics = await asyncio.to_thread(count_tapsi_licenses)
+            total_partners = len(fetch_all_partners())
+            mode_fa = "بکاپ کامل ردیس (Key/TTL/Data)" if res["mode"] == "redis_dump" else "لیست لایسنس‌ها"
+            report = (
+                "✅ <b>بازیابی دیتابیس با موفقیت انجام شد!</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"📄 فایل: <code>{esc(doc.file_name or 'backup.json')}</code>\n"
+                f"🧩 فرمت شناسایی‌شده: <b>{mode_fa}</b>\n"
+                f"📥 کلیدهای واردشده: <code>{res['restored']}</code>\n"
+                f"⏭ موارد ردشده: <code>{res['skipped']}</code>\n"
+                f"🗄 مجموع لایسنس‌های فعلی دیتابیس: <code>{total_lics}</code>\n"
+                f"👥 مجموع همکاران فعلی: <code>{total_partners}</code>"
+            )
+            await status_msg.edit_text(report, parse_mode="HTML", reply_markup=kb_database_menu())
+        except json.JSONDecodeError:
+            await status_msg.edit_text(
+                "❌ فایل ارسالی ساختار <code>JSON</code> معتبری ندارد.",
+                parse_mode="HTML",
+                reply_markup=kb_database_menu(),
+            )
+        except Exception as e:
+            await status_msg.edit_text(
+                f"❌ خطا در بازیابی بکاپ:\n<code>{esc(e)}</code>",
+                parse_mode="HTML",
+                reply_markup=kb_database_menu(),
+            )
+
+
+# ======================== کال‌بک‌های منوی شیشه‌ای ========================
+async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not is_admin(query.from_user.id):
+        if query:
+            await query.answer(f"⛔️ دسترسی غیرمجاز. آیدی شما: {query.from_user.id}", show_alert=True)
+        return
+
+    db = get_redis()
+    if not db:
+        await query.answer("❌ دیتابیس ردیس متصل نیست! متغیر REDIS_URL را بررسی کنید.", show_alert=True)
+        return
+
+    uid = query.from_user.id
+    data_cb = query.data
+    now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if data_cb == "tapsi_home":
+        context.user_data.pop("awaiting_input", None)
+        await query.answer()
+        await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
+        return
+
+    if data_cb == "tapsi_cancel_input":
+        context.user_data.pop("awaiting_input", None)
+        await query.answer("لغو شد")
+        await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
+        return
+
+    if data_cb == "tapsi_stop_scan":
+        info = ACTIVE_SCANS.get(uid)
+        if info and not info["task"].done():
+            info["cancel"].set()
+            await query.answer("⛔ درخواست توقف اسکن ثبت شد", show_alert=True)
+        else:
+            await query.answer("اسکن فعالی در حال اجرا نیست.", show_alert=True)
+        return
+
+    if data_cb == "tapsi_menu_discounts":
+        await query.answer("⏳ در حال محاسبه آمار تخفیف‌ها...")
+        records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+        await safe_edit_html(
+            query,
+            build_summary_html(records, "چکر و گزارش تخفیف‌های تپسی"),
+            reply_markup=kb_discounts_menu("db"),
+        )
+        return
+
+    if data_cb == "tapsi_menu_database":
+        await query.answer()
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📂 <b>دیتابیس و خروجی‌های نشست تپسی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🗄 کل لایسنس‌های موجود: <code>{total_lics}</code>\n"
+            "نوع گزارش یا عملیات مورد نظر را انتخاب کنید:"
+        )
+        await safe_edit_html(query, text, reply_markup=kb_database_menu())
+        return
+
+    if data_cb == "tapsi_view_logs":
+        await query.answer()
+        await safe_edit_html(query, get_request_logs_html(), reply_markup=kb_back_to_main())
+        return
+
+    # --- بکاپ خودکار کانال و بازیابی دیتابیس ---
+    if data_cb == "tapsi_backup_menu":
+        await query.answer()
+        cfg = get_backup_config()
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb == "tapsi_backup_toggle":
+        cfg = get_backup_config()
+        if not cfg.get("channel_id") and not cfg.get("enabled"):
+            await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
+            return
+        cfg["enabled"] = not cfg.get("enabled", False)
+        save_backup_config(cfg)
+        await query.answer("✅ وضعیت بکاپ خودکار تغییر کرد")
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb in ("tapsi_backup_interval_up", "tapsi_backup_interval_down"):
+        cfg = get_backup_config()
+        delta = 1 if data_cb.endswith("up") else -1
+        cfg["interval_hours"] = max(1, min(48, int(cfg.get("interval_hours") or 6) + delta))
+        save_backup_config(cfg)
+        await query.answer(f"⏱ بازه بکاپ: هر {cfg['interval_hours']} ساعت")
+        await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
+        return
+
+    if data_cb == "tapsi_backup_set_channel_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "backup_set_channel"
+        await safe_edit_html(
+            query,
+            "📢 <b>تنظیم کانال بکاپ خودکار</b>\n\n"
+            "آیدی عددی کانال (مثلاً <code>-1001234567890</code>) یا یوزرنیم کانال (مثلاً <code>@my_backup_ch</code>) را ارسال کنید:\n\n"
+            "💡 <i>فراموش نکنید ابتدا ربات را در کانال ادمین کنید.</i>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb == "tapsi_restore_web_link":
+        await query.answer()
+        token = create_restore_token(1800)
+        if PUBLIC_BASE_URL:
+            url = f"{PUBLIC_BASE_URL}/restore?token={token}"
+            txt = (
+                "🌐 <b>لینک امن آپلود فایل بکاپ حجیم (+20MB)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"🔗 <a href=\"{esc(url)}\">باز کردن صفحه آپلود بکاپ</a>\n"
+                f"<code>{esc(url)}</code>\n\n"
+                "⏱ اعتبار: <b>۳۰ دقیقه</b> | فرمت: <code>.json / .zip / .gz</code>"
+            )
+        else:
+            txt = (
+                "🌐 <b>توکن امن آپلود فایل حجیم ساخته شد:</b>\n\n"
+                f"<code>/restore?token={esc(token)}</code>\n\n"
+                "💡 آدرس سرویس Render/Railway خود را ابتدای مسیر بالا بگذارید و در مرورگر باز کنید."
+            )
+        await safe_edit_html(query, txt, reply_markup=kb_backup_menu(get_backup_config()))
+        return
+
+    if data_cb == "tapsi_restore_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "restore_backup"
+        await safe_edit_html(
+            query,
+            "📥 <b>بازیابی بکاپ دیتابیس (JSON)</b>\n\n"
+            "فایل بکاپ <code>.json</code> خود را همینجا ارسال کنید تا تمام کلیدها و نشست‌ها به‌صورت خودکار وارد دیتابیس ردیس شوند.\n"
+            "<i>(پشتیبانی از هر دو فرمت بکاپ ردیس و بکاپ لیست لایسنس‌ها)</i>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb == "tapsi_backup_send_now":
+        cfg = get_backup_config()
+        if not cfg.get("channel_id"):
+            await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
+            return
+        await query.answer("⏳ در حال ارسال بکاپ به کانال...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, cfg["channel_id"], reason="بکاپ دستی از پنل")
+        if ok:
+            cfg["last_backup_ts"] = time.time()
+            cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_backup_config(cfg)
+            await safe_reply_html(query.message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(cfg['channel_id'])}</code>")
+        else:
+            await safe_reply_html(query.message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
+        return
+
+    if data_cb == "tapsi_backup_download_redis":
+        await query.answer("⏳ در حال ساخت بکاپ کامل ردیس...")
+        ok, msg = await send_redis_backup_to_chat(context.bot, query.message.chat_id, reason="دانلود مستقیم بکاپ")
+        if not ok:
+            await safe_reply_html(query.message, f"❌ خطا در ساخت بکاپ:\n<code>{esc(msg)}</code>")
+        return
+
+    # --- منو و تنظیمات پروکسی ---
+    if data_cb == "tapsi_proxy_menu":
+        await query.answer()
+        cfg = get_proxy_config()
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb == "tapsi_proxy_toggle":
+        cfg = get_proxy_config()
+        if not cfg.get("proxies") and not cfg.get("enabled"):
+            await query.answer("⚠️ ابتدا حداقل یک پروکسی اضافه کنید.", show_alert=True)
+            return
+        cfg["enabled"] = not cfg.get("enabled", False)
+        if cfg["enabled"] and cfg.get("mode") == "off":
+            cfg["mode"] = "rotate" if len(cfg.get("proxies", [])) > 1 else "single"
+        save_proxy_config(cfg)
+        await query.answer("✅ وضعیت پروکسی تغییر کرد")
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb in ("tapsi_proxy_mode_single", "tapsi_proxy_mode_rotate"):
+        cfg = get_proxy_config()
+        cfg["mode"] = "single" if data_cb.endswith("single") else "rotate"
+        if cfg.get("proxies"):
+            cfg["enabled"] = True
+        save_proxy_config(cfg)
+        await query.answer("✅ حالت پروکسی ذخیره شد")
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb == "tapsi_proxy_toggle_fallback":
+        cfg = get_proxy_config()
+        cfg["fallback_direct"] = not cfg.get("fallback_direct", False)
+        save_proxy_config(cfg)
+        await query.answer("✅ تنظیم Fallback ذخیره شد")
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb in ("tapsi_proxy_timeout_up", "tapsi_proxy_timeout_down"):
+        cfg = get_proxy_config()
+        delta = 1 if data_cb.endswith("up") else -1
+        cfg["timeout"] = max(3, min(30, safe_int(cfg.get("timeout"), 8) + delta))
+        save_proxy_config(cfg)
+        await query.answer(f"⏱ تایم‌اوت: {cfg['timeout']} ثانیه")
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb in ("tapsi_proxy_conc_up", "tapsi_proxy_conc_down"):
+        cfg = get_proxy_config()
+        delta = 5 if data_cb.endswith("up") else -5
+        cfg["concurrency"] = max(1, min(50, safe_int(cfg.get("concurrency"), 15) + delta))
+        save_proxy_config(cfg)
+        await query.answer(f"⚡ همزمانی: {cfg['concurrency']}")
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb == "tapsi_proxy_clear":
+        cfg = get_proxy_config()
+        cfg["proxies"] = []
+        cfg["enabled"] = False
+        cfg["mode"] = "off"
+        save_proxy_config(cfg)
+        await query.answer("🗑 لیست پروکسی‌ها پاک شد", show_alert=True)
+        await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
+        return
+
+    if data_cb == "tapsi_proxy_test":
+        await query.answer("🧪 شروع تست اتصال...")
+        await run_proxy_test(query.message)
+        return
+
+    if data_cb in ("tapsi_proxy_set_prompt", "tapsi_proxy_add_prompt"):
+        await query.answer()
+        context.user_data["awaiting_input"] = "proxy_set" if "set" in data_cb else "proxy_add"
+        action_lbl = "جایگزینی کامل لیست پروکسی" if "set" in data_cb else "افزودن به لیست پروکسی"
+        await safe_edit_html(
+            query,
+            f"🛡 <b>{action_lbl}</b>\n\n"
+            "لیست پروکسی‌ها را به‌صورت متن (هر خط یک پروکسی) یا فایل <code>TXT</code> ارسال کنید:\n"
+            "<code>http://user:pass@ip:port</code>\n"
+            "<code>ip:port:user:pass</code>\n"
+            "<code>socks5://user:pass@ip:port</code>",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    # --- عملیات اسکن تخفیف‌ها ---
+    if data_cb == "tapsi_scan_all_discounts":
+        records = await asyncio.to_thread(fetch_all_tapsi_records, True)
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+        await query.answer("⚡ اسکن کل دیتابیس شروع شد...")
+        await start_background_db_scan(query.message, uid, records)
+        return
+
+    if data_cb == "tapsi_batch_discounts_prompt":
+        await query.answer()
+        context.user_data["awaiting_input"] = "batch_discounts"
+        await safe_edit_html(
+            query,
+            "📋 <b>چک تخفیف روی لیست یا فایل دلخواه</b>\n\n"
+            "لیست کلیدهای لایسنس (<code>TAPSI-...</code>)، شماره‌های موبایل یا کدهای همکار را به‌صورت متن یا فایل <code>TXT/CSV</code> ارسال کنید:",
+            reply_markup=kb_cancel_input(),
+        )
+        return
+
+    if data_cb == "tapsi_batch_rescan_discounts":
+        recs, _ = load_last_batch_records(uid)
+        if not recs:
+            await query.answer("⚠️ آخرین لیست یافت نشد. لیست جدید ارسال کنید.", show_alert=True)
+            return
+        await query.answer("🔄 اسکن مجدد لیست آغاز شد...")
+        raw_keys = "\n".join(r.get("license_key", "") for r in recs if r.get("license_key"))
+        await execute_batch_check(query.message, uid, raw_keys)
+        return
+
+    if data_cb.startswith("tapsi_out_db_") or data_cb.startswith("tapsi_out_batch_"):
+        if data_cb.startswith("tapsi_out_batch_"):
+            scope = "batch"
+            action_key = data_cb.replace("tapsi_out_batch_", "", 1)
+            target_records, not_found = load_last_batch_records(uid)
+        else:
+            scope = "db"
+            action_key = data_cb.replace("tapsi_out_db_", "", 1)
+            target_records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+            not_found = None
+
+        if not target_records:
+            await query.answer("⚠️ رکوردی برای نمایش یا خروجی وجود ندارد!", show_alert=True)
+            return
+        await query.answer("⏳ در حال آماده‌سازی خروجی...")
+        await send_output_file(query.message, target_records, action_key, scope=scope, not_found=not_found)
+        return
+
+    # --- سایر عملیات‌های اصلی دیتابیس و سهمیه ---
+    if data_cb == "tapsi_help":
+        await query.answer()
+        help_text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "🔍 <b>راهنمای دستورات مدیریتی و چکر تخفیف تپسی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "🎟 <b>چکر تخفیف و پروکسی:</b>\n"
+            "• بررسی تکی/لیستی: <code>/check TAPSI-XXXX-XXXX</code>\n"
+            "• اسکن کل دیتابیس: <code>/check_all</code>\n"
+            "• توقف اسکن فعال: <code>/stop_scan</code>\n"
+            "• تنظیمات پروکسی: <code>/proxy</code> | <code>/test_proxy</code>\n"
+            "• ثبت سریع پروکسی: <code>/set_proxy ip:port</code> | <code>/proxy_off</code>\n"
+            "• مشاهده لاگ درخواست‌ها: <code>/logs</code>\n\n"
+            "👥 <b>مدیریت مجوز همکاران:</b>\n"
+            "• ساخت مجوز: <code>/add_user Ali 50</code>\n"
+            "• تغییر سقف: <code>/set_limit SUB-XXXXXX 120</code>\n"
+            "• ریست مصرف: <code>/reset_used SUB-XXXXXX</code>\n"
+            "• مسدود / رفع مسدودیت: <code>/block_user</code> | <code>/unblock_user</code>\n"
+            "• حذف کد همکار: <code>/del_user SUB-XXXXXX</code>\n\n"
+            "🔍 <b>مدیریت لایسنس‌ها:</b>\n"
+            "• جستجو: <code>/get TAPSI-XXXX-XXXX</code> یا <code>/get 0912...</code>\n"
+            "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>\n\n"
+            "📦 <b>بکاپ و بازیابی دیتابیس:</b>\n"
+            "• ارسال بکاپ دستی: <code>/backup</code>\n"
+            "• تنظیم کانال بکاپ: <code>/set_backup_channel -100...</code>\n"
+            "• لینک آپلود فایل حجیم: <code>/restore_link</code>\n"
+            "• بازیابی دیتابیس: ارسال مستقیم فایل <code>.json / .zip</code> به ربات"
+        )
+        await safe_edit_html(query, help_text, reply_markup=kb_back_to_main())
+        return
+
+    if data_cb == "tapsi_clear_confirm":
+        await query.answer()
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        confirm_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ بله، کل لایسنس‌ها پاک شوند", callback_data="tapsi_clear_execute"),
+                InlineKeyboardButton("❌ انصراف", callback_data="tapsi_menu_database"),
+            ]
+        ])
+        await safe_edit_html(
+            query,
+            "⚠️ <b>هشدار جدی:</b>\n\n"
+            f"آیا از حذف تمامی <code>{total_lics}</code> لایسنس ذخیره‌شده در دیتابیس تپسی اطمینان دارید؟\n"
+            "<i>(کدهای اشتراک همکاران حذف نخواهند شد.)</i>",
+            reply_markup=confirm_kb,
+        )
+        return
+
+    if data_cb == "tapsi_clear_execute":
+        keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
+        deleted_count = 0
+        for i in range(0, len(keys), 500):
+            deleted_count += db.delete(*keys[i : i + 500])
+        await query.answer(f"✅ {deleted_count} لایسنس حذف شد.", show_alert=True)
+        await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
+        return
+
+    if data_cb == "tapsi_partners":
+        await query.answer()
+        partners = await asyncio.to_thread(fetch_all_partners)
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "👥 <b>مدیریت مجوز و سهمیه همکاران تپسی</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━\n",
+        ]
+        if not partners:
+            lines.append("هنوز هیچ کد اشتراکی نساخته‌اید.\n")
+        else:
+            for idx, p in enumerate(partners, start=1):
+                status_icon = "🟢 فعال" if p.get("active", True) else "🔴 مسدود"
+                used = int(p.get("used", 0))
+                limit = int(p.get("limit", 0))
+                rem = max(0, limit - used)
+                lines.append(
+                    f"{idx}. 👤 <b>{esc(p.get('name'))}</b> (<code>{esc(p.get('code'))}</code>)\n"
+                    f"   ├ وضعیت: {status_icon}\n"
+                    f"   └ مصرف‌شده: <code>{used} / {limit}</code> (باقی‌مانده: <code>{rem}</code>)\n"
+                )
+
+        lines.append("📌 <b>دستورات مدیریت مجوزها:</b>")
+        lines.append("➕ ساخت مجوز جدید: <code>/add_user Ali 50</code>")
+        lines.append("🔄 تغییر سقف سهمیه: <code>/set_limit SUB-XXXXXX 100</code>")
+        lines.append("♻️ صفر کردن مصرف: <code>/reset_used SUB-XXXXXX</code>")
+        lines.append("🚫 مسدود کردن: <code>/block_user SUB-XXXXXX</code>")
+        lines.append("🟢 رفع مسدودیت: <code>/unblock_user SUB-XXXXXX</code>")
+        lines.append("🗑 حذف کد: <code>/del_user SUB-XXXXXX</code>")
+
+        await safe_edit_html(query, "\n".join(lines), reply_markup=kb_back_to_main())
+        return
+
+    need_session = data_cb in ("tapsi_extract", "tapsi_export_json")
+    records = await asyncio.to_thread(fetch_all_tapsi_records, need_session)
+
+    if data_cb == "tapsi_stats":
+        await query.answer()
+        total = len(records)
+        known_phones = {
+            r.get("phone_number")
+            for r in records
+            if r.get("phone_number") and r.get("phone_number") not in ("unknown", "نامشخص")
+        }
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        today_count = sum(1 for r in records if str(r.get("created_at", "")).startswith(today_prefix))
+        latest_time = records[0].get("created_at", "-") if records else "بدون رکورد"
+        partners = fetch_all_partners()
+        active_partners = sum(1 for p in partners if p.get("active", True))
+        ds = compute_discounts_summary(records)
+
+        partner_counts = {}
+        for r in records:
+            pn = r.get("partner_name") or "ثبت مستقیم/قدیمی"
+            partner_counts[pn] = partner_counts.get(pn, 0) + 1
+        top_partners_lines = [
+            f"   • {esc(k)}: <code>{v}</code> لایسنس"
+            for k, v in sorted(partner_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+        ]
+        breakdown = "\n".join(top_partners_lines) if top_partners_lines else "   • بدون داده"
+
+        text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📊 <b>گزارش آماری دیتابیس تپسی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🗂 کل لایسنس‌های موجود: <code>{total}</code>\n"
+            f"📱 شماره‌های یکتای شناسایی‌شده: <code>{len(known_phones)}</code>\n"
+            f"📅 لایسنس‌های ثبت‌شده امروز: <code>{today_count}</code>\n"
+            f"🎁 اکانت‌های تخفیف‌دار: <code>{ds['with_discounts']}</code> (<code>{ds['total_discounts']}</code> کد)\n"
+            f"👥 همکاران تعریف‌شده: <code>{len(partners)}</code> (فعال: <code>{active_partners}</code>)\n"
+            f"🕓 آخرین ثبت: <code>{esc(latest_time)}</code>\n\n"
+            "🏆 <b>عملکرد همکاران:</b>\n"
+            f"{breakdown}"
+        )
+        await safe_edit_html(query, text, reply_markup=kb_back_to_main())
+
+    elif data_cb == "tapsi_partners":
+        await query.answer()
+        partners = fetch_all_partners()
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "👥 <b>مدیریت مجوز و سهمیه همکاران تپسی</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━\n",
+        ]
+        if not partners:
+            lines.append("هنوز هیچ کد اشتراکی نساخته‌اید.\n")
+        else:
+            for idx, p in enumerate(partners, start=1):
+                status_icon = "🟢 فعال" if p.get("active", True) else "🔴 مسدود"
+                used = int(p.get("used", 0))
+                limit = int(p.get("limit", 0))
+                rem = max(0, limit - used)
+                lines.append(
+                    f"{idx}. 👤 <b>{esc(p.get('name'))}</b> (<code>{esc(p.get('code'))}</code>)\n"
+                    f"   ├ وضعیت: {status_icon}\n"
+                    f"   └ مصرف‌شده: <code>{used} / {limit}</code> (باقی‌مانده: <code>{rem}</code>)\n"
+                )
+
+        lines.append("📌 <b>دستورات مدیریت مجوزها:</b>")
+        lines.append("➕ ساخت مجوز جدید: <code>/add_user Ali 50</code>")
+        lines.append("🔄 تغییر سقف سهمیه: <code>/set_limit SUB-XXXXXX 100</code>")
+        lines.append("♻️ صفر کردن مصرف: <code>/reset_used SUB-XXXXXX</code>")
+        lines.append("🚫 مسدود کردن: <code>/block_user SUB-XXXXXX</code>")
+        lines.append("🟢 رفع مسدودیت: <code>/unblock_user SUB-XXXXXX</code>")
+        lines.append("🗑 حذف کد: <code>/del_user SUB-XXXXXX</code>")
+
+        await safe_edit_html(query, "\n".join(lines), reply_markup=kb_back_to_main())
+
+    elif data_cb == "tapsi_list_inline":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer()
+        preview_limit = 30
+        lines = [
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"📋 <b>لیست لایسنس‌ها و شماره‌های تپسی ({min(len(records), preview_limit)} مورد اخیر از {len(records)})</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━\n",
+        ]
+        for idx, r in enumerate(records[:preview_limit], start=1):
+            lic = r.get("license_key", "-")
+            phone = r.get("phone_number", "نامشخص")
+            pname = r.get("partner_name", "")
+            ptag = f" ({esc(pname)})" if pname else ""
+            td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0)
+            dtag = f" 🎁{td}" if td > 0 else ""
+            lines.append(f"{idx}. 📱 <code>{esc(phone)}</code> ➔ <code>{esc(lic)}</code>{ptag}{dtag}")
+
+        if len(records) > preview_limit:
+            lines.append(f"\n💡 <i>برای مشاهده تمام {len(records)} مورد، خروجی TXT یا اکسل (CSV) را بگیرید.</i>")
+
+        await safe_edit_html(query, "\n".join(lines), reply_markup=kb_database_menu())
+
+    elif data_cb == "tapsi_export_pairs":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال ساخت گزارش لایسنس و شماره‌ها...")
+        lines = [
+            "==========================================",
+            "   گزارش لایسنس‌های تپسی به همراه شماره   ",
+            f"   تاریخ خروجی: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"   تعداد کل: {len(records)}",
+            "==========================================\n",
+        ]
+        for idx, r in enumerate(records, start=1):
+            lic = r.get("license_key", "-")
+            phone = r.get("phone_number", "نامشخص")
+            pname = r.get("partner_name", "-")
+            pcode = r.get("partner_code", "-")
+            created = r.get("created_at", "-")
+            lines.append(f"[{idx}] شماره: {phone} | لایسنس: {lic} | سازنده: {pname} ({pcode}) | زمان: {created}")
+
+        doc = io.BytesIO("\n".join(lines).encode("utf-8"))
+        doc.name = f"Tapsi_License_Phone_Report_{now_tag}.txt"
+        await query.message.reply_document(
+            doc,
+            caption=f"📄 <b>گزارش کامل لایسنس‌های تپسی به همراه شماره و نام سازنده</b>\n🔢 تعداد کل: <code>{len(records)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_extract":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال آماده‌سازی فایل کوکی‌ها...")
+        lines = ["گزارش کامل نشست‌ها و کوکی‌های تپسی", "=" * 45, ""]
+        for idx, data in enumerate(records, start=1):
+            lines.append(f"[{idx}] لایسنس: {data.get('license_key')}")
+            lines.append(f"شماره: {data.get('phone_number', 'نامشخص')}")
+            lines.append(f"سازنده: {data.get('partner_name', '-')} ({data.get('partner_code', '-')})")
+            lines.append(f"زمان ثبت: {data.get('created_at')}")
+            lines.append(f"Cookies:\n{data.get('cookies')}")
+            lines.append("-" * 45)
+
+        doc = io.BytesIO("\n".join(lines).encode("utf-8"))
+        doc.name = f"Tapsi_Sessions_Cookies_{now_tag}.txt"
+        await query.message.reply_document(
+            doc,
+            caption=f"📥 <b>بکاپ کامل کوکی‌ها و نشست‌های تپسی</b>\n🔢 تعداد: <code>{len(records)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_export_keys":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال استخراج لیست لایسنس‌ها...")
+        keys_only = [r.get("license_key", "") for r in records if r.get("license_key")]
+        doc = io.BytesIO("\n".join(keys_only).encode("utf-8"))
+        doc.name = f"Tapsi_Only_Licenses_{now_tag}.txt"
+        await query.message.reply_document(
+            doc,
+            caption=f"🔑 <b>لیست خام کلیدهای لایسنس تپسی</b>\n🔢 تعداد: <code>{len(keys_only)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_export_phones":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال استخراج لیست شماره‌ها...")
+        phones_list = []
+        for r in records:
+            p = r.get("phone_number", "")
+            if p and p not in ("unknown", "نامشخص") and p not in phones_list:
+                phones_list.append(p)
+
+        content = "\n".join(phones_list) if phones_list else "هیچ شماره مشخصی ثبت نشده است."
+        doc = io.BytesIO(content.encode("utf-8"))
+        doc.name = f"Tapsi_Phones_{now_tag}.txt"
+        await query.message.reply_document(
+            doc,
+            caption=f"📱 <b>لیست شماره‌های یکتای استخراج‌شده</b>\n🔢 تعداد: <code>{len(phones_list)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_export_csv":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال تولید فایل اکسل (CSV)...")
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow([
+            "ردیف",
+            "کلید لایسنس",
+            "شماره موبایل",
+            "سازنده (همکار)",
+            "کد اشتراک",
+            "تعداد تخفیف فعال",
+            "تعداد کلیدهای LocalStorage",
+            "زمان ثبت",
+        ])
+        for idx, r in enumerate(records, start=1):
+            td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0)
+            writer.writerow([
+                idx,
+                r.get("license_key", ""),
+                r.get("phone_number", "نامشخص"),
+                r.get("partner_name", "-"),
+                r.get("partner_code", "-"),
+                td,
+                r.get("storage_keys_count", "-"),
+                r.get("created_at", ""),
+            ])
+
+        doc = io.BytesIO(output.getvalue().encode("utf-8-sig"))
+        doc.name = f"Tapsi_Report_{now_tag}.csv"
+        await query.message.reply_document(
+            doc,
+            caption=f"📊 <b>فایل اکسل (CSV) گزارش لایسنس‌ها، شماره‌ها و تخفیف‌های تپسی</b>\n🔢 تعداد: <code>{len(records)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_export_json":
+        if not records:
+            await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
+            return
+
+        await query.answer("⏳ در حال آماده‌سازی بکاپ کامل JSON...")
+        json_bytes = json.dumps(records, ensure_ascii=False, indent=2).encode("utf-8")
+        doc = io.BytesIO(json_bytes)
+        doc.name = f"Tapsi_Full_Backup_{now_tag}.json"
+        await query.message.reply_document(
+            doc,
+            caption=f"📦 <b>بکاپ کامل دیتابیس تپسی (شامل Cookies و LocalStorage)</b>\n🔢 تعداد نشست‌ها: <code>{len(records)}</code>",
+            parse_mode="HTML",
+        )
+
+    elif data_cb == "tapsi_help":
+        await query.answer()
+        help_text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "🔍 <b>راهنمای دستورات مدیریتی و چکر تخفیف تپسی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "🎟 <b>چکر تخفیف و پروکسی:</b>\n"
+            "• بررسی تکی/لیستی: <code>/check TAPSI-XXXX-XXXX</code>\n"
+            "• اسکن کل دیتابیس: <code>/check_all</code>\n"
+            "• توقف اسکن فعال: <code>/stop_scan</code>\n"
+            "• تنظیمات پروکسی: <code>/proxy</code> | <code>/test_proxy</code>\n"
+            "• ثبت سریع پروکسی: <code>/set_proxy ip:port</code> | <code>/proxy_off</code>\n"
+            "• مشاهده لاگ درخواست‌ها: <code>/logs</code>\n\n"
+            "👥 <b>مدیریت مجوز همکاران:</b>\n"
+            "• ساخت مجوز: <code>/add_user Ali 50</code>\n"
+            "• تغییر سقف: <code>/set_limit SUB-XXXXXX 120</code>\n"
+            "• ریست مصرف: <code>/reset_used SUB-XXXXXX</code>\n"
+            "• مسدود / رفع مسدودیت: <code>/block_user</code> | <code>/unblock_user</code>\n"
+            "• حذف کد همکار: <code>/del_user SUB-XXXXXX</code>\n\n"
+            "🔍 <b>مدیریت لایسنس‌ها:</b>\n"
+            "• جستجو: <code>/get TAPSI-XXXX-XXXX</code> یا <code>/get 0912...</code>\n"
+            "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>\n\n"
+            "📦 <b>بکاپ و بازیابی دیتابیس:</b>\n"
+            "• ارسال بکاپ دستی: <code>/backup</code>\n"
+            "• تنظیم کانال بکاپ: <code>/set_backup_channel -100...</code>\n"
+            "• بازیابی دیتابیس: ارسال مستقیم فایل <code>.json</code> به ربات"
+        )
+        await safe_edit_html(query, help_text, reply_markup=kb_back_to_main())
+
+    elif data_cb == "tapsi_clear_confirm":
+        await query.answer()
+        confirm_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ بله، کل لایسنس‌ها پاک شوند", callback_data="tapsi_clear_execute"),
+                InlineKeyboardButton("❌ انصراف", callback_data="tapsi_menu_database"),
+            ]
+        ])
+        await safe_edit_html(
+            query,
+            "⚠️ <b>هشدار جدی:</b>\n\n"
+            f"آیا از حذف تمامی <code>{len(records)}</code> لایسنس ذخیره‌شده در دیتابیس تپسی اطمینان دارید؟\n"
+            "<i>(کدهای اشتراک همکاران حذف نخواهند شد.)</i>",
+            reply_markup=confirm_kb,
+        )
+
+    elif data_cb == "tapsi_clear_execute":
+        keys = db.keys(f"{REDIS_PREFIX}*")
+        deleted_count = db.delete(*keys) if keys else 0
+        await query.answer(f"✅ {deleted_count} لایسنس حذف شد.", show_alert=True)
+        await safe_edit_html(query, get_welcome_text(), reply_markup=kb_tapsi_admin())
+
+
+# ======================== راه‌اندازی ربات داخل چرخه حیات FastAPI (مناسب Railway) ========================
+tg_application = None
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    global tg_application
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_TOKEN != "توکن_ربات_تپسی_را_اینجا_بگذارید":
+        try:
+            tg_application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+            tg_application.add_handler(CommandHandler("start", start_tapsi_bot))
+            tg_application.add_handler(CommandHandler("admin", start_tapsi_bot))
+            tg_application.add_handler(CommandHandler("add_user", add_user_cmd))
+            tg_application.add_handler(CommandHandler("set_limit", set_limit_cmd))
+            tg_application.add_handler(CommandHandler("reset_used", reset_used_cmd))
+            tg_application.add_handler(CommandHandler("block_user", block_user_cmd))
+            tg_application.add_handler(CommandHandler("unblock_user", unblock_user_cmd))
+            tg_application.add_handler(CommandHandler("del_user", del_user_cmd))
+            tg_application.add_handler(CommandHandler("get", get_license_cmd))
+            tg_application.add_handler(CommandHandler("delete", delete_tapsi_license))
+            tg_application.add_handler(CommandHandler("check", check_discounts_cmd))
+            tg_application.add_handler(CommandHandler("check_all", check_all_discounts_cmd))
+            tg_application.add_handler(CommandHandler("stop_scan", stop_scan_cmd))
+            tg_application.add_handler(CommandHandler("proxy", proxy_cmd))
+            tg_application.add_handler(CommandHandler("set_proxy", set_proxy_cmd))
+            tg_application.add_handler(CommandHandler("proxy_off", proxy_off_cmd))
+            tg_application.add_handler(CommandHandler("test_proxy", test_proxy_cmd))
+            tg_application.add_handler(CommandHandler("logs", logs_cmd))
+            tg_application.add_handler(CommandHandler("backup", backup_now_cmd))
+            tg_application.add_handler(CommandHandler("set_backup_channel", set_backup_channel_cmd))
+            tg_application.add_handler(CommandHandler("restore_link", restore_link_cmd))
+            tg_application.add_handler(CallbackQueryHandler(tapsi_callbacks, pattern="^tapsi_"))
+            tg_application.add_handler(MessageHandler(filters.Document.ALL, handle_document_input))
+            tg_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
+
+            await tg_application.initialize()
+            await tg_application.bot.delete_webhook(drop_pending_updates=True)
+            await tg_application.start()
+            await tg_application.updater.start_polling(drop_pending_updates=True)
+            tg_application.bot_data["backup_task"] = asyncio.create_task(auto_backup_loop())
+            logger.info("🤖 ربات مدیریت تپسی، سهمیه‌بندی، چکر تخفیف و بکاپ خودکار با موفقیت استارت شد!")
+        except Exception as e:
+            logger.error(f"❌ خطا در استارت ربات تلگرام تپسی: {e}")
+    else:
+        logger.critical("❌ متغیر TELEGRAM_BOT_TOKEN یا BOT_TOKEN در Railway تنظیم نشده است!")
+
+    yield
+
+    if tg_application:
+        bt = tg_application.bot_data.get("backup_task")
+        if bt and not bt.done():
+            bt.cancel()
+        try:
+            await tg_application.updater.stop()
+            await tg_application.stop()
+            await tg_application.shutdown()
+        except Exception:
+            pass
+
+
+# ======================== وب‌سرور FastAPI ========================
+class TapsiData(BaseModel):
+    cookies: str
+    local_storage: str
+    phone_number: str = "unknown"
+    partner_code: str = ""
+
+
+app = FastAPI(title="Tapsi License, Quota & Discount API", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/tapsi/partner-status/{partner_code}")
+async def check_partner_status(partner_code: str):
+    """بررسی وضعیت و سهمیه باقی‌مانده کد اشتراک همکار از داخل برنامه اندروید."""
+    rk, pdata = get_partner_record(partner_code)
+    if not rk or not pdata:
+        raise HTTPException(status_code=404, detail="کد اشتراک یافت نشد")
+    used = int(pdata.get("used", 0))
+    limit = int(pdata.get("limit", 0))
+    return {
+        "success": True,
+        "name": pdata.get("name", "همکار"),
+        "code": pdata.get("code"),
+        "active": bool(pdata.get("active", True)),
+        "used": used,
+        "limit": limit,
+        "remaining": max(0, limit - used),
+    }
+
+
+@app.post("/api/tapsi/create-license")
+async def create_tapsi_license(data: TapsiData):
+    """دریافت اطلاعات نشست تپسی پس از اعتبارسنجی قطعی کد اشتراک و سهمیه همکار."""
+    db = get_redis()
+    if not db:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    partner_code = (data.partner_code or "").strip().upper()
+    if not partner_code:
+        raise HTTPException(
+            status_code=403,
+            detail="بدون وارد کردن کد اشتراک امکان صدور لایسنس وجود ندارد. ابتدا کد اشتراک خود را در بالای برنامه ثبت کنید.",
+        )
+
+    rk, pdata = get_partner_record(partner_code)
+    if not rk or not pdata:
+        raise HTTPException(
+            status_code=403,
+            detail="کد اشتراک وارد شده معتبر نیست. لطفاً کد صحیح را از مدیر دریافت کنید.",
+        )
+    if not pdata.get("active", True):
+        raise HTTPException(
+            status_code=403,
+            detail="این کد اشتراک توسط مدیریت غیرفعال یا مسدود شده است.",
+        )
+
+    used = int(pdata.get("used", 0))
+    limit = int(pdata.get("limit", 0))
+    if used >= limit:
+        raise HTTPException(
+            status_code=403,
+            detail=f"سهمیه ساخت لایسنس شما به پایان رسیده است ({used}/{limit}). جهت شارژ مجدد با مدیر هماهنگ کنید.",
+        )
+
+    raw_cookies = (data.cookies or "").strip()
+    raw_storage = (data.local_storage or "").strip()
+    if (not raw_cookies or raw_cookies == "empty") and (not raw_storage or raw_storage == "{}"):
+        raise HTTPException(
+            status_code=400,
+            detail="اطلاعات نشست خالی است؛ ابتدا وارد حساب تپسی و سوپرمارکت شوید.",
+        )
+
+    used += 1
+    pdata["used"] = used
+    db.set(rk, json.dumps(pdata, ensure_ascii=False))
+
+    partner_name = pdata.get("name", "همکار")
+    quota_used = used
+    quota_limit = limit
+    quota_remaining = max(0, limit - used)
+
+    license_key = generate_tapsi_license()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    detected_phone = extract_phone_from_session(raw_storage, raw_cookies, data.phone_number)
+
+    try:
+        storage_obj = json.loads(raw_storage)
+        storage_keys_count = len(storage_obj) if isinstance(storage_obj, dict) else 1
+    except Exception:
+        storage_keys_count = 1
+
+    redis_data = {
+        "license_key": license_key,
+        "phone_number": detected_phone,
+        "cookies": raw_cookies or "empty",
+        "local_storage": raw_storage or "{}",
+        "storage_keys_count": storage_keys_count,
+        "partner_code": partner_code,
+        "partner_name": partner_name,
+        "created_at": now_str,
+    }
+
+    try:
+        db.set(f"{REDIS_PREFIX}{license_key}", json.dumps(redis_data, ensure_ascii=False))
+    except Exception as e:
+        logger.error(f"Redis save error: {e}")
+        raise HTTPException(status_code=500, detail="Database save error")
+
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_TOKEN != "توکن_ربات_تپسی_را_اینجا_بگذارید":
+        bot = tg_application.bot if tg_application else Bot(token=TELEGRAM_BOT_TOKEN)
+        for admin_id in ALLOWED_USER_IDS:
+            try:
+                msg = (
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    "🔥 <b>لایسنس جدید تپسی صادر شد!</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"🔑 لایسنس: <code>{esc(license_key)}</code>\n"
+                    f"📱 شماره موبایل: <code>{esc(detected_phone)}</code>\n"
+                    f"👤 سازنده: <code>{esc(partner_name)}</code> (<code>{esc(partner_code)}</code>)\n"
+                    f"📊 سهمیه مصرف‌شده: <code>{quota_used}/{quota_limit}</code> (باقی‌مانده: <code>{quota_remaining}</code>)\n"
+                    f"⏰ زمان ثبت: <code>{esc(now_str)}</code>\n\n"
+                    "✅ اطلاعات نشست و کوکی‌ها با موفقیت در ردیس ذخیره شد."
+                )
+                await bot.send_message(chat_id=admin_id, text=msg, parse_mode="HTML")
+            except Exception as e:
+                logger.error(f"Failed to notify admin {admin_id}: {e}")
+
+    return JSONResponse(
+        content={
+            "success": True,
+            "license_key": license_key,
+            "phone_number": detected_phone,
+            "partner_name": partner_name,
+            "quota_used": quota_used,
+            "quota_limit": quota_limit,
+            "quota_remaining": quota_remaining,
+            "message": "License created successfully",
+        }
+    )
+
+
+@app.get("/api/tapsi/check-discounts/{license_key}")
+async def api_check_license_discounts(license_key: str):
+    """بررسی آنلاین تخفیف‌های یک لایسنس مشخص از طریق API."""
+    db = get_redis()
+    if not db:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    rk, raw = find_redis_key_for_license(license_key)
+    if not rk or not raw:
+        raise HTTPException(status_code=404, detail="License not found")
+    rec = json.loads(raw)
+    di = await inspect_tapsi_account_discounts(rec.get("cookies", ""), rec.get("local_storage", "{}"))
+    rec["discounts_info"] = di
+    db.set(rk, json.dumps(rec, ensure_ascii=False))
+    return JSONResponse(content={"success": True, "license_key": rec.get("license_key"), "discounts_info": di})
+
+
+@app.get("/api/tapsi/get-license/{license_key}")
+async def get_tapsi_license(license_key: str):
+    """اندپوینت دریافت اطلاعات نشست برای اپلیکیشن کلاینت تپسی."""
+    clean_key = (license_key or "").strip()
+    if not clean_key.lower().startswith("tapsi-"):
+        raise HTTPException(status_code=400, detail="Invalid license format")
+    db = get_redis()
+    if not db:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    _, raw = find_redis_key_for_license(clean_key)
+    if not raw:
+        raise HTTPException(status_code=404, detail="License not found")
+
+    return JSONResponse(content={"success": True, "data": json.loads(raw)})
+
+
+@app.get("/restore", response_class=HTMLResponse)
+async def restore_backup_page(token: str = ""):
+    exp = RESTORE_TOKENS.get(token)
+    if not exp or exp < time.time():
+        return HTMLResponse(
+            "<html dir='rtl'><body style='font-family:tahoma,sans-serif;background:#111;color:#f55;padding:40px;text-align:center'>"
+            "<h2>⛔ لینک نامعتبر یا منقضی شده است</h2>"
+            "<p style='color:#ccc'>در ربات تلگرام دستور <code>/restore_link</code> را بزنید تا لینک جدید ساخته شود.</p>"
+            "</body></html>",
+            status_code=403,
+        )
+    html_page = f"""<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>بازیابی بکاپ دیتابیس تپسی</title>
+<style>
+  body{{font-family:tahoma,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
+  .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;max-width:480px;width:100%;box-shadow:0 10px 30px rgba(0,0,0,.4)}}
+  h2{{margin:0 0 12px;color:#38bdf8;font-size:20px}}
+  p{{color:#94a3b8;font-size:14px;line-height:1.7}}
+  input[type=file]{{width:100%;padding:12px;background:#0f172a;border:1px dashed #475569;border-radius:10px;color:#e2e8f0;margin:14px 0;box-sizing:border-box}}
+  button{{width:100%;padding:13px;background:#0284c7;color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:bold;cursor:pointer}}
+  button:disabled{{background:#475569;cursor:not-allowed}}
+  #status{{margin-top:16px;padding:12px;border-radius:10px;background:#0f172a;font-size:13px;line-height:1.8;white-space:pre-wrap;display:none}}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>📦 بازیابی بکاپ دیتابیس تپسی</h2>
+  <p>فایل بکاپ <b>.json</b>، <b>.zip</b> یا <b>.gz</b> خود را انتخاب کنید (بدون محدودیت حجم ۲۰ مگابایت تلگرام):</p>
+  <input id="fileInput" type="file" accept=".json,.zip,.gz">
+  <button id="uploadBtn" onclick="uploadBackup()">🚀 شروع آپلود و بازیابی</button>
+  <div id="status"></div>
+</div>
+<script>
+async function uploadBackup() {{
+  const inp = document.getElementById('fileInput');
+  const btn = document.getElementById('uploadBtn');
+  const st = document.getElementById('status');
+  if (!inp.files || !inp.files.length) {{ alert('لطفاً یک فایل انتخاب کنید.'); return; }}
+  const file = inp.files[0];
+  btn.disabled = true;
+  st.style.display = 'block';
+  st.style.color = '#fbbf24';
+  st.textContent = '⏳ در حال آپلود فایل (' + (file.size/1024/1024).toFixed(2) + ' MB) و وارد کردن به دیتابیس ردیس... لطفاً صفحه را نبندید.';
+  try {{
+    const res = await fetch('/api/tapsi/restore-upload?token={esc(token)}&filename=' + encodeURIComponent(file.name), {{
+      method: 'POST',
+      body: file
+    }});
+    const data = await res.json();
+    if (res.ok && data.success) {{
+      st.style.color = '#4ade80';
+      st.textContent = '✅ بازیابی با موفقیت انجام شد!\n'
+        + '📥 کلیدهای واردشده: ' + data.restored + '\n'
+        + '⏭ موارد ردشده: ' + data.skipped + '\n'
+        + '🗄 مجموع لایسنس‌های فعلی دیتابیس: ' + data.total_licenses;
+    }} else {{
+      st.style.color = '#f87171';
+      st.textContent = '❌ خطا: ' + (data.detail || JSON.stringify(data));
+    }}
+  }} catch (e) {{
+    st.style.color = '#f87171';
+    st.textContent = '❌ خطای ارتباط با سرور: ' + e.message;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+</script>
+</body></html>"""
+    return HTMLResponse(html_page)
+
+
+@app.post("/api/tapsi/restore-upload")
+async def api_restore_upload(request: Request, token: str = "", filename: str = "backup.json"):
+    exp = RESTORE_TOKENS.get(token)
+    if not exp or exp < time.time():
+        raise HTTPException(status_code=403, detail="لینک نامعتبر یا منقضی شده است.")
+    raw_bytes = await request.body()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="فایل خالی است.")
+    try:
+        raw_text = await asyncio.to_thread(extract_json_text_from_bytes, raw_bytes, filename)
+        res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
+        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        return JSONResponse(content={
+            "success": True,
+            "mode": res["mode"],
+            "restored": res["restored"],
+            "skipped": res["skipped"],
+            "total_licenses": total_lics,
+        })
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/health")
+async def health_check():
+    db = get_redis()
+    db_status = "connected" if db else "disconnected"
+    bot_status = "running" if tg_application else "stopped"
+    return {
+        "status": "ok",
+        "service": "tapsi-license-discount-manager",
+        "database": db_status,
+        "bot": bot_status,
+    }
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
