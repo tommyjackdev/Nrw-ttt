@@ -1,4 +1,4 @@
-```python
+
 # -*- coding: utf-8 -*-
 import asyncio
 import csv
@@ -4407,4 +4407,4 @@ async def health_check():
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
-```
+
