@@ -21,10 +21,24 @@ import urllib.request
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+import functools
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 
-import redis
+try:
+    import redis
+except ImportError:
+    redis = None
+
+try:
+    import psycopg2
+    from psycopg2 import extras as pg_extras
+    from psycopg2 import pool as pg_pool
+except ImportError:
+    psycopg2 = None
+    pg_extras = None
+    pg_pool = None
+
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -50,7 +64,7 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-# --- متغیرهای محیطی (پشتیبانی از هر دو نام متغیر در Railway) ---
+# --- متغیرهای محیطی (پشتیبانی از PostgreSQL روی Railway/Render + مهاجرت خودکار از Redis) ---
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN")
     or os.getenv("BOT_TOKEN")
@@ -62,7 +76,18 @@ ALLOWED_USER_IDS = [
     int(x.strip()) for x in re.split(r"[,\s]+", allowed_users_env) if x.strip().isdigit()
 ]
 
-REDIS_URL = os.getenv("REDIS_URL")
+RAW_DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_URL")
+    or os.getenv("PG_URL")
+    or ""
+).strip()
+if RAW_DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + RAW_DATABASE_URL[len("postgres://"):]
+else:
+    DATABASE_URL = RAW_DATABASE_URL
+
+REDIS_URL = (os.getenv("REDIS_URL") or "").strip()
 PORT = int(os.getenv("PORT", 8000))
 DEFAULT_ENV_PROXY = (os.getenv("TAPSI_PROXY") or os.getenv("PROXY_URL") or "").strip()
 
@@ -71,6 +96,7 @@ PARTNER_PREFIX = "tapsi:partner:"
 PROXY_CONFIG_KEY = "tapsi:settings:proxy"
 BACKUP_CONFIG_KEY = "tapsi:settings:backup"
 LAST_BATCH_PREFIX = "tapsi:last_batch:"
+MIGRATION_FLAG_KEY = "migration:redis_v1_done"
 
 BACKUP_CHANNEL_ID = (os.getenv("BACKUP_CHANNEL_ID") or "").strip()
 PUBLIC_BASE_URL = (
@@ -102,13 +128,193 @@ TAPSI_CATEGORY_LABELS = {
 }
 
 HTTP_EXECUTOR = ThreadPoolExecutor(max_workers=80)
+DB_EXECUTOR = ThreadPoolExecutor(max_workers=16)
 ACTIVE_SCANS = {}  # user_id -> {'cancel': asyncio.Event, 'task': asyncio.Task, 'started_at': float}
-_STARTING_SCANS = set()  # user_id set while scan startup awaits are in progress
+_STARTING_SCANS = set()
 REQUEST_LOG_BUFFER = deque(maxlen=60)
 _proxy_cycle_lock = threading.Lock()
 _proxy_rr_index = 0
 
-# --- اتصال به ردیس (با بازیابی خودکار اتصال و تایم‌اوت ایمن) ---
+
+async def run_db(fn, *args, **kwargs):
+    """اجرای عملیات دیتابیس روی ThreadPool اختصاصی تا استخر پیش‌فرض هیچ‌گاه قفل نشود."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(DB_EXECUTOR, functools.partial(fn, *args, **kwargs))
+
+
+# --- استخر اتصال PostgreSQL (دیتابیس اصلی) ---
+_pg_pool_instance = None
+_pg_lock = threading.Lock()
+_pg_schema_ready = False
+_last_migration_report = None
+
+
+def reset_pg_pool():
+    global _pg_pool_instance, _pg_schema_ready
+    with _pg_lock:
+        old = _pg_pool_instance
+        _pg_pool_instance = None
+        _pg_schema_ready = False
+    if old is not None:
+        try:
+            old.closeall()
+        except Exception:
+            pass
+
+
+def get_pg_pool():
+    global _pg_pool_instance
+    if not DATABASE_URL:
+        return None
+    if psycopg2 is None or pg_pool is None:
+        logger.error("❌ کتابخانه psycopg2-binary نصب نیست! requirements.txt را نصب کنید.")
+        return None
+    with _pg_lock:
+        if _pg_pool_instance is not None and not _pg_pool_instance.closed:
+            return _pg_pool_instance
+    try:
+        new_pool = pg_pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=12,
+            dsn=DATABASE_URL,
+            connect_timeout=6,
+        )
+        with _pg_lock:
+            _pg_pool_instance = new_pool
+        logger.info("✅ اتصال به PostgreSQL (دیتابیس اصلی تپسی) برقرار شد.")
+        return new_pool
+    except Exception as e:
+        logger.error(f"❌ خطا در اتصال به PostgreSQL: {e}")
+        return None
+
+
+@contextmanager
+def pg_conn():
+    pool_obj = get_pg_pool()
+    if pool_obj is None:
+        raise RuntimeError("دیتابیس PostgreSQL متصل نیست (DATABASE_URL را بررسی کنید).")
+    conn = pool_obj.getconn()
+    broken = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = 15000")
+        yield conn
+        conn.commit()
+    except Exception:
+        broken = bool(getattr(conn, "closed", 0))
+        try:
+            if not broken:
+                conn.rollback()
+        except Exception:
+            broken = True
+        raise
+    finally:
+        try:
+            pool_obj.putconn(conn, close=broken)
+        except Exception:
+            pass
+
+
+def db_available() -> bool:
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+def init_pg_schema() -> bool:
+    global _pg_schema_ready
+    if not DATABASE_URL or psycopg2 is None:
+        return False
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS tapsi_licenses (
+                        license_key TEXT PRIMARY KEY,
+                        phone_number TEXT NOT NULL DEFAULT 'نامشخص',
+                        partner_code TEXT NOT NULL DEFAULT '',
+                        partner_name TEXT NOT NULL DEFAULT '',
+                        cookies TEXT NOT NULL DEFAULT 'empty',
+                        local_storage TEXT NOT NULL DEFAULT '{}',
+                        storage_keys_count INTEGER NOT NULL DEFAULT 1,
+                        discounts_info JSONB,
+                        total_discounts INTEGER NOT NULL DEFAULT 0,
+                        discount_status TEXT NOT NULL DEFAULT '',
+                        food_count INTEGER NOT NULL DEFAULT 0,
+                        cab_count INTEGER NOT NULL DEFAULT 0,
+                        market_count INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT '',
+                        extra_data JSONB NOT NULL DEFAULT '{}'::jsonb
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS tapsi_partners (
+                        code TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        quota_limit INTEGER NOT NULL DEFAULT 0,
+                        used INTEGER NOT NULL DEFAULT 0,
+                        active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TEXT NOT NULL DEFAULT ''
+                    );
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS tapsi_settings (
+                        key TEXT PRIMARY KEY,
+                        value JSONB NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT ''
+                    );
+                """)
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_lic_created ON tapsi_licenses (created_at DESC);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_lic_phone ON tapsi_licenses (phone_number);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_lic_partner ON tapsi_licenses (partner_code);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_lic_disc_total ON tapsi_licenses (total_discounts DESC);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_lic_disc_status ON tapsi_licenses (discount_status);")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_tapsi_partners_created ON tapsi_partners (created_at DESC);")
+        _pg_schema_ready = True
+        logger.info("✅ جدول‌ها و ایندکس‌های PostgreSQL آماده شدند.")
+        return True
+    except Exception as e:
+        logger.error(f"❌ خطا در ایجاد ساختار PostgreSQL: {e}")
+        return False
+
+
+def db_get_setting(key: str, default=None):
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT value FROM tapsi_settings WHERE key = %s", (key,))
+                row = cur.fetchone()
+                return row[0] if row else default
+    except Exception as e:
+        logger.error(f"Error reading setting {key}: {e}")
+        return default
+
+
+def db_set_setting(key: str, value_obj):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tapsi_settings (key, value, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (key) DO UPDATE
+                    SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                    """,
+                    (key, pg_extras.Json(value_obj), now_str),
+                )
+        return True
+    except Exception as e:
+        logger.error(f"Error saving setting {key}: {e}")
+        return False
+
+
+# --- اتصال اختیاری به ردیس (فقط برای مهاجرت خودکار/دستی دیتابیس قدیمی به PostgreSQL) ---
 redis_client = None
 _redis_lock = threading.Lock()
 _redis_last_ping_ts = 0.0
@@ -130,6 +336,8 @@ def reset_redis():
 
 def get_redis(force_ping: bool = False):
     global redis_client, _redis_last_ping_ts
+    if not REDIS_URL or redis is None:
+        return None
     now = time.monotonic()
     with _redis_lock:
         client = redis_client
@@ -146,24 +354,23 @@ def get_redis(force_ping: bool = False):
         except Exception:
             reset_redis()
 
-    if REDIS_URL:
-        try:
-            new_client = redis.from_url(
-                REDIS_URL,
-                decode_responses=True,
-                socket_timeout=5.0,
-                socket_connect_timeout=5.0,
-                retry_on_timeout=True,
-                health_check_interval=30,
-            )
-            new_client.ping()
-            with _redis_lock:
-                redis_client = new_client
-                _redis_last_ping_ts = time.monotonic()
-            logger.info("✅ اتصال به ردیس (پروژه تپسی) برقرار شد.")
-            return new_client
-        except Exception as e:
-            logger.error(f"❌ خطا در اتصال به ردیس تپسی: {e}")
+    try:
+        new_client = redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_timeout=8.0,
+            socket_connect_timeout=6.0,
+            retry_on_timeout=False,
+            health_check_interval=30,
+        )
+        new_client.ping()
+        with _redis_lock:
+            redis_client = new_client
+            _redis_last_ping_ts = time.monotonic()
+        logger.info("✅ اتصال موقت به Redis (برای انتقال دیتابیس) برقرار شد.")
+        return new_client
+    except Exception as e:
+        logger.error(f"❌ خطا در اتصال به Redis: {e}")
     return None
 
 
@@ -284,19 +491,10 @@ def default_proxy_config() -> dict:
 
 
 def get_proxy_config() -> dict:
-    db = get_redis()
     base = default_proxy_config()
-    if not db:
-        return base
-    raw = db.get(PROXY_CONFIG_KEY)
-    if not raw:
-        return base
-    try:
-        saved = json.loads(raw)
-        if isinstance(saved, dict):
-            base.update(saved)
-    except Exception:
-        pass
+    saved = db_get_setting(PROXY_CONFIG_KEY)
+    if isinstance(saved, dict):
+        base.update(saved)
     proxies = [p for p in (base.get("proxies") or []) if isinstance(p, str) and p.strip()]
     base["proxies"] = proxies
     if not proxies:
@@ -313,12 +511,7 @@ def save_proxy_config(cfg: dict) -> dict:
     if not cfg.get("proxies"):
         cfg["enabled"] = False
         cfg["mode"] = "off"
-    db = get_redis()
-    if db:
-        try:
-            db.set(PROXY_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
-        except Exception as e:
-            logger.error(f"Proxy config save error: {e}")
+    db_set_setting(PROXY_CONFIG_KEY, cfg)
     return cfg
 
 
@@ -356,39 +549,8 @@ def normalize_license_key(raw_key: str) -> str:
     return cleaned
 
 
-def find_redis_key_for_license(raw_key: str):
-    db = get_redis()
-    if not db:
-        return None, None
-    norm_key = normalize_license_key(raw_key)
-    candidates = [
-        f"{REDIS_PREFIX}{norm_key}",
-        f"{REDIS_PREFIX}{raw_key.strip()}",
-        f"{REDIS_PREFIX}{raw_key.strip().upper()}",
-    ]
-    for rk in candidates:
-        val = db.get(rk)
-        if val:
-            return rk, val
-    return None, None
-
-
-def get_partner_record(partner_code: str):
-    db = get_redis()
-    if not db or not partner_code:
-        return None, None
-    clean_code = partner_code.strip().upper()
-    rk = f"{PARTNER_PREFIX}{clean_code}"
-    raw = db.get(rk)
-    if not raw:
-        return None, None
-    try:
-        return rk, json.loads(raw)
-    except Exception:
-        return None, None
-
-
 def _chunked_mget(db, keys: list, chunk_size: int = 100) -> list:
+    """خواندن دسته‌ای از Redis قدیمی (فقط در مهاجرت)."""
     values = []
     for i in range(0, len(keys), chunk_size):
         chunk = keys[i : i + chunk_size]
@@ -422,24 +584,649 @@ def _safe_parse_json_dict(raw):
         return None
 
 
+_STANDARD_LICENSE_KEYS = {
+    "license_key",
+    "phone_number",
+    "partner_code",
+    "partner_name",
+    "cookies",
+    "local_storage",
+    "storage_keys_count",
+    "discounts_info",
+    "total_discounts",
+    "discount_status",
+    "food_count",
+    "cab_count",
+    "market_count",
+    "created_at",
+}
+
+
+def _discount_counts_from_info(di) -> tuple:
+    if not isinstance(di, dict):
+        return 0, "", 0, 0, 0
+    total_d = safe_int(di.get("total_discounts"), 0)
+    status_d = str(di.get("status") or "")
+    food_c = safe_int(di.get("food_count"), 0)
+    cab_c = safe_int(di.get("cab_count"), 0)
+    market_c = safe_int(di.get("market_count"), 0)
+    if total_d == 0 and isinstance(di.get("discounts"), list) and di.get("discounts"):
+        total_d = len(di["discounts"])
+    return total_d, status_d, food_c, cab_c, market_c
+
+
+def _row_to_license_dict(row, include_session: bool = True) -> dict:
+    if include_session:
+        (
+            license_key,
+            phone_number,
+            partner_code,
+            partner_name,
+            cookies,
+            local_storage,
+            storage_keys_count,
+            discounts_info,
+            total_discounts,
+            discount_status,
+            food_count,
+            cab_count,
+            market_count,
+            created_at,
+            extra_data,
+        ) = row
+    else:
+        (
+            license_key,
+            phone_number,
+            partner_code,
+            partner_name,
+            storage_keys_count,
+            discounts_info,
+            total_discounts,
+            discount_status,
+            food_count,
+            cab_count,
+            market_count,
+            created_at,
+            extra_data,
+        ) = row
+        cookies = None
+        local_storage = None
+
+    rec = dict(extra_data) if isinstance(extra_data, dict) else {}
+    rec["license_key"] = license_key
+    rec["phone_number"] = phone_number or "نامشخص"
+    rec["partner_code"] = partner_code or ""
+    rec["partner_name"] = partner_name or ""
+    rec["storage_keys_count"] = safe_int(storage_keys_count, 1)
+    rec["total_discounts"] = safe_int(total_discounts, 0)
+    rec["discount_status"] = discount_status or ""
+    rec["food_count"] = safe_int(food_count, 0)
+    rec["cab_count"] = safe_int(cab_count, 0)
+    rec["market_count"] = safe_int(market_count, 0)
+    rec["created_at"] = created_at or ""
+    if discounts_info is not None:
+        rec["discounts_info"] = discounts_info
+    if include_session:
+        rec["cookies"] = cookies if cookies is not None else "empty"
+        rec["local_storage"] = local_storage if local_storage is not None else "{}"
+    else:
+        rec.pop("cookies", None)
+        rec.pop("local_storage", None)
+    return rec
+
+
+def _upsert_license_cur(cur, item_dict: dict, overwrite: bool = True):
+    lic_key = str(item_dict.get("license_key") or "").strip()
+    if not lic_key:
+        return False
+    lic_key = normalize_license_key(lic_key)
+    raw_cookies = item_dict.get("cookies")
+    if raw_cookies is None:
+        cookies_str = "empty"
+    elif isinstance(raw_cookies, str):
+        cookies_str = raw_cookies
+    else:
+        cookies_str = json.dumps(raw_cookies, ensure_ascii=False)
+
+    raw_ls = item_dict.get("local_storage")
+    if raw_ls is None:
+        ls_str = "{}"
+    elif isinstance(raw_ls, str):
+        ls_str = raw_ls
+    else:
+        ls_str = json.dumps(raw_ls, ensure_ascii=False)
+
+    phone_raw = str(item_dict.get("phone_number") or "نامشخص").strip() or "نامشخص"
+    partner_code = str(item_dict.get("partner_code") or "").strip().upper()
+    partner_name = str(item_dict.get("partner_name") or "").strip()
+    created_at = str(item_dict.get("created_at") or "").strip()
+    storage_keys_count = safe_int(item_dict.get("storage_keys_count"), 0)
+    if storage_keys_count <= 0:
+        try:
+            ls_obj = json.loads(ls_str)
+            storage_keys_count = len(ls_obj) if isinstance(ls_obj, dict) else 1
+        except Exception:
+            storage_keys_count = 1
+
+    di = item_dict.get("discounts_info") if isinstance(item_dict.get("discounts_info"), dict) else None
+    total_d, status_d, food_c, cab_c, market_c = _discount_counts_from_info(di)
+    if di is None:
+        total_d = safe_int(item_dict.get("total_discounts"), 0)
+        status_d = str(item_dict.get("discount_status") or "")
+        food_c = safe_int(item_dict.get("food_count"), 0)
+        cab_c = safe_int(item_dict.get("cab_count"), 0)
+        market_c = safe_int(item_dict.get("market_count"), 0)
+
+    extra = {k: v for k, v in item_dict.items() if k not in _STANDARD_LICENSE_KEYS}
+    di_json = pg_extras.Json(di) if di is not None else None
+    extra_json = pg_extras.Json(extra)
+
+    if overwrite:
+        cur.execute(
+            """
+            INSERT INTO tapsi_licenses (
+                license_key, phone_number, partner_code, partner_name,
+                cookies, local_storage, storage_keys_count, discounts_info,
+                total_discounts, discount_status, food_count, cab_count,
+                market_count, created_at, extra_data
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (license_key) DO UPDATE SET
+                phone_number = EXCLUDED.phone_number,
+                partner_code = EXCLUDED.partner_code,
+                partner_name = EXCLUDED.partner_name,
+                cookies = EXCLUDED.cookies,
+                local_storage = EXCLUDED.local_storage,
+                storage_keys_count = EXCLUDED.storage_keys_count,
+                discounts_info = COALESCE(EXCLUDED.discounts_info, tapsi_licenses.discounts_info),
+                total_discounts = CASE WHEN EXCLUDED.discounts_info IS NOT NULL THEN EXCLUDED.total_discounts ELSE tapsi_licenses.total_discounts END,
+                discount_status = CASE WHEN EXCLUDED.discounts_info IS NOT NULL THEN EXCLUDED.discount_status ELSE tapsi_licenses.discount_status END,
+                food_count = CASE WHEN EXCLUDED.discounts_info IS NOT NULL THEN EXCLUDED.food_count ELSE tapsi_licenses.food_count END,
+                cab_count = CASE WHEN EXCLUDED.discounts_info IS NOT NULL THEN EXCLUDED.cab_count ELSE tapsi_licenses.cab_count END,
+                market_count = CASE WHEN EXCLUDED.discounts_info IS NOT NULL THEN EXCLUDED.market_count ELSE tapsi_licenses.market_count END,
+                created_at = CASE WHEN EXCLUDED.created_at <> '' THEN EXCLUDED.created_at ELSE tapsi_licenses.created_at END,
+                extra_data = EXCLUDED.extra_data
+            """,
+            (
+                lic_key, phone_raw, partner_code, partner_name,
+                cookies_str, ls_str, storage_keys_count, di_json,
+                total_d, status_d, food_c, cab_c, market_c, created_at, extra_json,
+            ),
+        )
+    else:
+        cur.execute(
+            """
+            INSERT INTO tapsi_licenses (
+                license_key, phone_number, partner_code, partner_name,
+                cookies, local_storage, storage_keys_count, discounts_info,
+                total_discounts, discount_status, food_count, cab_count,
+                market_count, created_at, extra_data
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (license_key) DO NOTHING
+            """,
+            (
+                lic_key, phone_raw, partner_code, partner_name,
+                cookies_str, ls_str, storage_keys_count, di_json,
+                total_d, status_d, food_c, cab_c, market_c, created_at, extra_json,
+            ),
+        )
+    return True
+
+
+def _upsert_partner_cur(cur, item_dict: dict, overwrite: bool = True):
+    code = str(item_dict.get("code") or "").strip().upper()
+    if not code:
+        return False
+    name = str(item_dict.get("name") or "همکار").strip() or "همکار"
+    quota_limit = max(0, safe_int(item_dict.get("limit", item_dict.get("quota_limit", 0)), 0))
+    used = max(0, safe_int(item_dict.get("used", 0), 0))
+    active = bool(item_dict.get("active", True))
+    created_at = str(item_dict.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    if overwrite:
+        cur.execute(
+            """
+            INSERT INTO tapsi_partners (code, name, quota_limit, used, active, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (code) DO UPDATE SET
+                name = EXCLUDED.name,
+                quota_limit = EXCLUDED.quota_limit,
+                used = EXCLUDED.used,
+                active = EXCLUDED.active,
+                created_at = CASE WHEN EXCLUDED.created_at <> '' THEN EXCLUDED.created_at ELSE tapsi_partners.created_at END
+            """,
+            (code, name, quota_limit, used, active, created_at),
+        )
+    else:
+        cur.execute(
+            """
+            INSERT INTO tapsi_partners (code, name, quota_limit, used, active, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (code) DO NOTHING
+            """,
+            (code, name, quota_limit, used, active, created_at),
+        )
+    return True
+
+
+def _row_to_partner_dict(row) -> dict:
+    code, name, quota_limit, used, active, created_at = row
+    return {
+        "code": code,
+        "name": name,
+        "limit": safe_int(quota_limit, 0),
+        "used": safe_int(used, 0),
+        "active": bool(active),
+        "created_at": created_at or "",
+    }
+
+
+def fetch_license_record(raw_key: str, include_session: bool = True):
+    if not raw_key or not get_pg_pool():
+        return None
+    norm_key = normalize_license_key(raw_key)
+    candidates = []
+    for k in (norm_key, raw_key.strip(), raw_key.strip().upper()):
+        if k and k not in candidates:
+            candidates.append(k)
+    cols = (
+        "license_key, phone_number, partner_code, partner_name, cookies, local_storage, "
+        "storage_keys_count, discounts_info, total_discounts, discount_status, "
+        "food_count, cab_count, market_count, created_at, extra_data"
+        if include_session
+        else "license_key, phone_number, partner_code, partner_name, "
+        "storage_keys_count, discounts_info, total_discounts, discount_status, "
+        "food_count, cab_count, market_count, created_at, extra_data"
+    )
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {cols} FROM tapsi_licenses WHERE license_key = ANY(%s) LIMIT 1",
+                    (candidates,),
+                )
+                row = cur.fetchone()
+                return _row_to_license_dict(row, include_session=include_session) if row else None
+    except Exception as e:
+        logger.error(f"Error fetching license {raw_key}: {e}")
+        return None
+
+
+def delete_license_record(raw_key: str) -> bool:
+    if not raw_key or not get_pg_pool():
+        return False
+    norm_key = normalize_license_key(raw_key)
+    candidates = list({norm_key, raw_key.strip(), raw_key.strip().upper()})
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM tapsi_licenses WHERE license_key = ANY(%s)",
+                    (candidates,),
+                )
+                return (cur.rowcount or 0) > 0
+    except Exception as e:
+        logger.error(f"Error deleting license {raw_key}: {e}")
+        return False
+
+
+def clear_all_licenses() -> int:
+    if not get_pg_pool():
+        return 0
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM tapsi_licenses")
+                return int(cur.rowcount or 0)
+    except Exception as e:
+        logger.error(f"Error clearing licenses: {e}")
+        return 0
+
+
+def save_license_discounts(license_key: str, discounts_info: dict) -> bool:
+    if not license_key:
+        return False
+    batch_save_license_discounts([(license_key, discounts_info)])
+    return True
+
+
+def batch_save_license_discounts(items: list):
+    """به‌روزرسانی فقط ستون‌های تخفیف در PostgreSQL بدون بازنویسی cookies/local_storage."""
+    if not items or not get_pg_pool():
+        return
+    rows = []
+    for lic_key, di in items:
+        if not lic_key:
+            continue
+        total_d, status_d, food_c, cab_c, market_c = _discount_counts_from_info(di)
+        rows.append((
+            pg_extras.Json(di) if isinstance(di, dict) else None,
+            total_d,
+            status_d,
+            food_c,
+            cab_c,
+            market_c,
+            normalize_license_key(lic_key),
+        ))
+    if not rows:
+        return
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                pg_extras.execute_batch(
+                    cur,
+                    """
+                    UPDATE tapsi_licenses
+                    SET discounts_info = %s,
+                        total_discounts = %s,
+                        discount_status = %s,
+                        food_count = %s,
+                        cab_count = %s,
+                        market_count = %s
+                    WHERE license_key = %s
+                    """,
+                    rows,
+                    page_size=50,
+                )
+    except Exception as e:
+        logger.error(f"PostgreSQL batch discount update error: {e}")
+
+
+def fetch_license_batch_for_scan(after_key: str = "", batch_size: int = 40) -> list:
+    if not get_pg_pool():
+        return []
+    limit = max(1, min(200, safe_int(batch_size, 40)))
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT license_key, phone_number, partner_code, partner_name,
+                           cookies, local_storage, storage_keys_count, discounts_info,
+                           total_discounts, discount_status, food_count, cab_count,
+                           market_count, created_at, extra_data
+                    FROM tapsi_licenses
+                    WHERE license_key > %s
+                    ORDER BY license_key ASC
+                    LIMIT %s
+                    """,
+                    (after_key or "", limit),
+                )
+                return [_row_to_license_dict(r, include_session=True) for r in cur.fetchall()]
+    except Exception as e:
+        logger.error(f"Error fetching scan batch after {after_key}: {e}")
+        return []
+
+
+def fetch_tapsi_stats() -> dict:
+    empty = {
+        "total": 0,
+        "unique_phones": 0,
+        "today_count": 0,
+        "with_discounts": 0,
+        "total_discounts": 0,
+        "total_partners": 0,
+        "active_partners": 0,
+        "latest_time": "-",
+        "top_partners": [],
+    }
+    if not get_pg_pool():
+        return empty
+    today_prefix = datetime.now().strftime("%Y-%m-%d") + "%"
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        COUNT(*),
+                        COUNT(DISTINCT CASE WHEN phone_number NOT IN ('', 'unknown', 'نامشخص') THEN phone_number END),
+                        COUNT(*) FILTER (WHERE created_at LIKE %s),
+                        COUNT(*) FILTER (WHERE total_discounts > 0),
+                        COALESCE(SUM(total_discounts), 0),
+                        COALESCE(MAX(created_at), '-')
+                    FROM tapsi_licenses
+                    """,
+                    (today_prefix,),
+                )
+                row = cur.fetchone() or (0, 0, 0, 0, 0, "-")
+                cur.execute(
+                    """
+                    SELECT COUNT(*), COUNT(*) FILTER (WHERE active)
+                    FROM tapsi_partners
+                    """
+                )
+                prow = cur.fetchone() or (0, 0)
+                cur.execute(
+                    """
+                    SELECT
+                        CASE
+                            WHEN partner_name <> '' THEN partner_name
+                            WHEN partner_code <> '' THEN partner_code
+                            ELSE 'مستقیم / قدیمی'
+                        END AS label,
+                        COUNT(*) AS cnt
+                    FROM tapsi_licenses
+                    GROUP BY label
+                    ORDER BY cnt DESC
+                    LIMIT 10
+                    """
+                )
+                top_partners = [(r[0], int(r[1])) for r in cur.fetchall()]
+        return {
+            "total": int(row[0] or 0),
+            "unique_phones": int(row[1] or 0),
+            "today_count": int(row[2] or 0),
+            "with_discounts": int(row[3] or 0),
+            "total_discounts": int(row[4] or 0),
+            "latest_time": row[5] or "-",
+            "total_partners": int(prow[0] or 0),
+            "active_partners": int(prow[1] or 0),
+            "top_partners": top_partners,
+        }
+    except Exception as e:
+        logger.error(f"Error computing PostgreSQL stats: {e}")
+        return empty
+
+
+def get_partner_record(partner_code: str):
+    if not partner_code or not get_pg_pool():
+        return None, None
+    clean_code = partner_code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT code, name, quota_limit, used, active, created_at FROM tapsi_partners WHERE code = %s",
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None, None
+                return clean_code, _row_to_partner_dict(row)
+    except Exception as e:
+        logger.error(f"Error fetching partner {clean_code}: {e}")
+        return None, None
+
+
 def fetch_all_partners() -> list:
-    db = get_redis()
-    if not db:
+    if not get_pg_pool():
         return []
     try:
-        keys = list(db.scan_iter(match=f"{PARTNER_PREFIX}*", count=200))
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT code, name, quota_limit, used, active, created_at FROM tapsi_partners ORDER BY created_at DESC"
+                )
+                return [_row_to_partner_dict(r) for r in cur.fetchall()]
     except Exception as e:
-        logger.error(f"Error scanning partners: {e}")
+        logger.error(f"Error fetching partners: {e}")
         return []
-    if not keys:
-        return []
-    partners = []
-    for raw in _chunked_mget(db, keys, chunk_size=100):
-        obj = _safe_parse_json_dict(raw)
-        if obj is not None:
-            partners.append(obj)
-    partners.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    return partners
+
+
+def create_partner_record(name: str, limit: int):
+    if not get_pg_pool():
+        return None
+    clean_name = (name or "همکار").strip() or "همکار"
+    clean_limit = max(0, int(limit))
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                for _ in range(10):
+                    code = generate_partner_code()
+                    cur.execute(
+                        """
+                        INSERT INTO tapsi_partners (code, name, quota_limit, used, active, created_at)
+                        VALUES (%s, %s, %s, 0, TRUE, %s)
+                        ON CONFLICT (code) DO NOTHING
+                        RETURNING code, name, quota_limit, used, active, created_at
+                        """,
+                        (code, clean_name, clean_limit, created_at),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        return _row_to_partner_dict(row)
+        return False
+    except Exception as e:
+        logger.error(f"Error creating partner: {e}")
+        return False
+
+
+def update_partner_limit(code: str, new_limit: int):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tapsi_partners
+                    SET quota_limit = %s
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (max(0, int(new_limit)), clean_code),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error updating partner limit {clean_code}: {e}")
+        return None
+
+
+def add_partner_limit(code: str, delta: int):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tapsi_partners
+                    SET quota_limit = GREATEST(0, quota_limit + %s)
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (int(delta), clean_code),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error incrementing partner limit {clean_code}: {e}")
+        return None
+
+
+def reset_partner_used(code: str):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tapsi_partners
+                    SET used = 0
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error resetting partner used {clean_code}: {e}")
+        return None
+
+
+def set_partner_active(code: str, active: bool):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tapsi_partners
+                    SET active = %s
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (bool(active), clean_code),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error setting partner active {clean_code}: {e}")
+        return None
+
+
+def toggle_partner_active(code: str):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE tapsi_partners
+                    SET active = NOT active
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error toggling partner active {clean_code}: {e}")
+        return None
+
+
+def delete_partner_record(code: str):
+    if not code or not get_pg_pool():
+        return None
+    clean_code = code.strip().upper()
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM tapsi_partners
+                    WHERE code = %s
+                    RETURNING code, name, quota_limit, used, active, created_at
+                    """,
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                return _row_to_partner_dict(row) if row else None
+    except Exception as e:
+        logger.error(f"Error deleting partner {clean_code}: {e}")
+        return None
 
 
 def normalize_iran_phone(raw_phone: str) -> str:
@@ -540,44 +1327,50 @@ def extract_queries_from_input(raw_text: str) -> list:
 
 
 def count_tapsi_licenses() -> int:
-    """شمارش سریع تعداد لایسنس‌ها بدون بارگذاری کوکی‌ها و LocalStorage در رم."""
-    db = get_redis()
-    if not db:
+    """شمارش فوق‌سریع تعداد لایسنس‌ها با SELECT COUNT(*) در PostgreSQL."""
+    if not get_pg_pool():
         return 0
     try:
-        return sum(1 for _ in db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM tapsi_licenses")
+                row = cur.fetchone()
+                return int(row[0] or 0) if row else 0
     except Exception as e:
         logger.error(f"Error counting tapsi licenses: {e}")
         return 0
 
 
-def fetch_all_tapsi_records(include_session: bool = True) -> list:
-    db = get_redis()
-    if not db:
+def fetch_all_tapsi_records(include_session: bool = True, limit: int = None, offset: int = 0) -> list:
+    """خواندن رکوردها از PostgreSQL؛ وقتی include_session=False باشد ستون‌های حجیم اصلاً از دیتابیس خوانده نمی‌شوند."""
+    if not get_pg_pool():
         return []
+    cols = (
+        "license_key, phone_number, partner_code, partner_name, cookies, local_storage, "
+        "storage_keys_count, discounts_info, total_discounts, discount_status, "
+        "food_count, cab_count, market_count, created_at, extra_data"
+        if include_session
+        else "license_key, phone_number, partner_code, partner_name, "
+        "storage_keys_count, discounts_info, total_discounts, discount_status, "
+        "food_count, cab_count, market_count, created_at, extra_data"
+    )
+    sql = f"SELECT {cols} FROM tapsi_licenses ORDER BY created_at DESC, license_key ASC"
+    params = []
+    if limit is not None and int(limit) > 0:
+        sql += " LIMIT %s OFFSET %s"
+        params.extend([int(limit), max(0, int(offset or 0))])
     try:
-        keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=200))
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                return [_row_to_license_dict(r, include_session=include_session) for r in cur.fetchall()]
     except Exception as e:
-        logger.error(f"Error scanning tapsi records: {e}")
-        return []
-    if not keys:
+        logger.error(f"Error fetching tapsi records: {e}")
         return []
 
-    records = []
-    for raw in _chunked_mget(db, keys, chunk_size=100):
-        obj = _safe_parse_json_dict(raw)
-        if obj is not None:
-            if not include_session:
-                obj.pop("cookies", None)
-                obj.pop("local_storage", None)
-            records.append(obj)
 
-    records.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    return records
-
-
-def resolve_records_by_queries(queries: list, all_records: list = None):
-    """تطبیق فوق‌سریع کلیدهای لایسنس (مستقیم از ردیس) و شماره‌ها/کدهای همکار (سبک بدون فشار رم)."""
+def resolve_records_by_queries(queries: list, all_records: list = None, include_session: bool = True):
+    """جستجوی ایندکس‌شده و فوق‌سریع کلیدهای لایسنس، شماره‌های موبایل و کدهای همکار در PostgreSQL."""
     matched = []
     matched_keys = set()
     not_found = []
@@ -586,98 +1379,90 @@ def resolve_records_by_queries(queries: list, all_records: list = None):
     if not clean_queries:
         return [], []
 
-    db = get_redis() if all_records is None else None
-    if all_records is None and db:
-        # فاز ۱: جستجوی مستقیم کلیدهای TAPSI-* در ردیس بدون بارگذاری کل دیتابیس
-        direct_queries = []
-        other_queries = []
+    if all_records is None and get_pg_pool():
+        lic_cands = []
+        phone_cands = []
+        partner_cands = []
         for q in clean_queries:
+            q_up = normalize_license_key(q)
             if q.upper().startswith("TAPSI-"):
-                direct_queries.append(q)
+                lic_cands.extend([q_up, q, q.upper()])
             else:
-                other_queries.append(q)
-
-        if direct_queries:
-            norm_list = [normalize_license_key(q) for q in direct_queries]
-            redis_keys = [f"{REDIS_PREFIX}{nk}" for nk in norm_list]
-            raw_vals = _chunked_mget(db, redis_keys, chunk_size=100)
-            missing_direct = []
-            for orig_q, nk, raw in zip(direct_queries, norm_list, raw_vals):
-                obj = _safe_parse_json_dict(raw)
-                if obj is not None:
-                    lk = (obj.get("license_key") or nk).upper()
-                    if lk not in matched_keys:
-                        matched_keys.add(lk)
-                        matched.append(obj)
+                ph = normalize_iran_phone(q)
+                if ph:
+                    phone_cands.append(ph)
                 else:
-                    missing_direct.append((orig_q, nk))
+                    partner_cands.append(q.upper())
 
-            # تلاش مجدد دسته‌ای (بدون N+1 درخواست تکی) برای کلیدهای با حروف اصلی/بزرگ
-            if missing_direct:
-                fb_keys = []
-                fb_map = []
-                for orig_q, nk in missing_direct:
-                    cands = []
-                    for c in (f"{REDIS_PREFIX}{orig_q}", f"{REDIS_PREFIX}{orig_q.upper()}"):
-                        if c != f"{REDIS_PREFIX}{nk}" and c not in cands:
-                            cands.append(c)
-                    start_idx = len(fb_keys)
-                    fb_keys.extend(cands)
-                    fb_map.append((orig_q, nk, start_idx, len(cands)))
+        cols = (
+            "license_key, phone_number, partner_code, partner_name, cookies, local_storage, "
+            "storage_keys_count, discounts_info, total_discounts, discount_status, "
+            "food_count, cab_count, market_count, created_at, extra_data"
+            if include_session
+            else "license_key, phone_number, partner_code, partner_name, "
+            "storage_keys_count, discounts_info, total_discounts, discount_status, "
+            "food_count, cab_count, market_count, created_at, extra_data"
+        )
 
-                fb_vals = _chunked_mget(db, fb_keys, chunk_size=100) if fb_keys else []
-                for orig_q, nk, start_idx, count in fb_map:
-                    obj = None
-                    for raw in fb_vals[start_idx : start_idx + count]:
-                        obj = _safe_parse_json_dict(raw)
-                        if obj is not None:
-                            break
-                    if obj is not None:
-                        lk = (obj.get("license_key") or nk).upper()
-                        if lk not in matched_keys:
-                            matched_keys.add(lk)
-                            matched.append(obj)
-                    else:
-                        not_found.append(orig_q)
-
-        if not other_queries:
-            return matched, not_found
-
-        # فاز ۲: برای شماره موبایل یا کد همکار، ابتدا سبک (بدون کوکی) جستجو می‌کنیم سپس فقط موارد پیداشده را کامل می‌خوانیم
-        light_records = fetch_all_tapsi_records(include_session=False)
+        by_lic = {}
         by_phone = {}
         by_partner = {}
-        for r in light_records:
-            ph = normalize_iran_phone(r.get("phone_number") or "")
-            if ph:
-                by_phone.setdefault(ph, []).append(r)
-            pc = (r.get("partner_code") or "").upper()
-            if pc:
-                by_partner.setdefault(pc, []).append(r)
+        try:
+            with pg_conn() as conn:
+                with conn.cursor() as cur:
+                    if lic_cands:
+                        cur.execute(
+                            f"SELECT {cols} FROM tapsi_licenses WHERE license_key = ANY(%s)",
+                            (list(set(lic_cands)),),
+                        )
+                        for r in cur.fetchall():
+                            rec = _row_to_license_dict(r, include_session=include_session)
+                            by_lic[(rec.get("license_key") or "").upper()] = rec
+                    if phone_cands:
+                        cur.execute(
+                            f"SELECT {cols} FROM tapsi_licenses WHERE phone_number = ANY(%s)",
+                            (list(set(phone_cands)),),
+                        )
+                        for r in cur.fetchall():
+                            rec = _row_to_license_dict(r, include_session=include_session)
+                            ph = normalize_iran_phone(rec.get("phone_number") or "")
+                            if ph:
+                                by_phone.setdefault(ph, []).append(rec)
+                    if partner_cands:
+                        cur.execute(
+                            f"SELECT {cols} FROM tapsi_licenses WHERE partner_code = ANY(%s)",
+                            (list(set(partner_cands)),),
+                        )
+                        for r in cur.fetchall():
+                            rec = _row_to_license_dict(r, include_session=include_session)
+                            pc = (rec.get("partner_code") or "").upper()
+                            if pc:
+                                by_partner.setdefault(pc, []).append(rec)
+        except Exception as e:
+            logger.error(f"Error resolving queries in PostgreSQL: {e}")
+            return [], clean_queries
 
-        need_full_keys = []
-        for q in other_queries:
-            q_phone = normalize_iran_phone(q)
+        for q_clean in clean_queries:
+            q_up = normalize_license_key(q_clean).upper()
+            q_phone = normalize_iran_phone(q_clean)
             hits = []
-            if q_phone and q_phone in by_phone:
+            if q_up in by_lic:
+                hits = [by_lic[q_up]]
+            elif q_clean.upper() in by_lic:
+                hits = [by_lic[q_clean.upper()]]
+            elif q_phone and q_phone in by_phone:
                 hits = by_phone[q_phone]
-            elif q.upper() in by_partner:
-                hits = by_partner[q.upper()]
+            elif q_clean.upper() in by_partner:
+                hits = by_partner[q_clean.upper()]
+
             if not hits:
-                not_found.append(q)
+                not_found.append(q_clean)
             else:
-                for h in hits:
-                    lk = (h.get("license_key") or "").upper()
-                    if lk and lk not in matched_keys:
-                        matched_keys.add(lk)
-                        need_full_keys.append(f"{REDIS_PREFIX}{normalize_license_key(lk)}")
-
-        if need_full_keys:
-            for raw in _chunked_mget(db, need_full_keys, chunk_size=100):
-                obj = _safe_parse_json_dict(raw)
-                if obj is not None:
-                    matched.append(obj)
-
+                for r in hits:
+                    rk = (r.get("license_key") or "").upper()
+                    if rk and rk not in matched_keys:
+                        matched_keys.add(rk)
+                        matched.append(r)
         return matched, not_found
 
     if all_records is None:
@@ -1163,7 +1948,7 @@ async def inspect_tapsi_account_discounts(
         result["error"] = "کوکی یا توکن نشست در رکورد یافت نشد"
         return result
 
-    cfg = proxy_cfg if proxy_cfg is not None else await asyncio.to_thread(get_proxy_config)
+    cfg = proxy_cfg if proxy_cfg is not None else await run_db(get_proxy_config)
     timeout = safe_int(cfg.get("timeout"), 8)
     fallback_direct = bool(cfg.get("fallback_direct", False))
     proxy_url = pick_proxy_for_request(cfg)
@@ -1577,28 +2362,17 @@ def get_request_logs_html() -> str:
 
 
 # ======================== موتور اسکن موازی پرسرعت ========================
-def _flush_redis_batch(db, items: list):
-    if not db or not items:
-        return
-    try:
-        pipe = db.pipeline(transaction=False)
-        for rk, payload in items:
-            pipe.set(rk, payload)
-        pipe.execute()
-    except Exception as e:
-        logger.error(f"Redis pipeline flush error: {e}")
-
-
 async def scan_records_discounts(
     records: list,
     progress_callback=None,
     cancel_event: asyncio.Event = None,
+    proxy_cfg: dict = None,
 ) -> list:
     if not records:
         return []
 
-    db = await asyncio.to_thread(get_redis)
-    proxy_cfg = await asyncio.to_thread(get_proxy_config)
+    if proxy_cfg is None:
+        proxy_cfg = await run_db(get_proxy_config)
     concurrency = safe_int(proxy_cfg.get("concurrency"), 15)
     sem = asyncio.Semaphore(concurrency)
     clients_pool = {}
@@ -1632,6 +2406,8 @@ async def scan_records_discounts(
             )
             new_rec = dict(rec)
             new_rec["discounts_info"] = di
+            new_rec["total_discounts"] = safe_int(di.get("total_discounts"), 0)
+            new_rec["discount_status"] = str(di.get("status") or "")
             updated_records[idx] = new_rec
 
             st = di.get("status")
@@ -1645,14 +2421,12 @@ async def scan_records_discounts(
                 error_count += 1
 
             lic = new_rec.get("license_key")
-            if db and lic:
-                pending_writes.append(
-                    (f"{REDIS_PREFIX}{lic}", json.dumps(new_rec, ensure_ascii=False))
-                )
+            if lic:
+                pending_writes.append((lic, di))
                 if len(pending_writes) >= 25:
                     batch = pending_writes[:]
                     pending_writes.clear()
-                    await asyncio.to_thread(_flush_redis_batch, db, batch)
+                    await run_db(batch_save_license_discounts, batch)
 
             done_count += 1
             now_m = time.monotonic()
@@ -1669,13 +2443,13 @@ async def scan_records_discounts(
         tasks = [asyncio.create_task(worker(i, r)) for i, r in enumerate(records)]
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
-        if db and pending_writes:
+        if pending_writes:
             batch = pending_writes[:]
             pending_writes.clear()
             try:
-                await asyncio.to_thread(_flush_redis_batch, db, batch)
+                await run_db(batch_save_license_discounts, batch)
             except Exception as e:
-                logger.error(f"Final Redis batch flush error: {e}")
+                logger.error(f"Final PostgreSQL discount batch flush error: {e}")
         for client in list(clients_pool.values()):
             try:
                 await client.aclose()
@@ -1688,28 +2462,17 @@ async def scan_records_discounts(
 
 # ======================== ذخیره و بازیابی آخرین لیست بررسی‌شده ========================
 def save_last_batch(user_id: int, license_keys: list, not_found: list):
-    db = get_redis()
-    if not db:
-        return
-    try:
-        db.set(
-            f"{LAST_BATCH_PREFIX}{user_id}",
-            json.dumps({"keys": license_keys, "not_found": not_found}, ensure_ascii=False),
-            ex=86400 * 7,
-        )
-    except Exception:
-        pass
+    db_set_setting(
+        f"{LAST_BATCH_PREFIX}{user_id}",
+        {"keys": list(license_keys or []), "not_found": list(not_found or []), "saved_at": time.time()},
+    )
 
 
 def load_last_batch_records(user_id: int):
-    db = get_redis()
-    if not db:
-        return [], []
-    raw = db.get(f"{LAST_BATCH_PREFIX}{user_id}")
-    if not raw:
+    data = db_get_setting(f"{LAST_BATCH_PREFIX}{user_id}")
+    if not isinstance(data, dict):
         return [], []
     try:
-        data = json.loads(raw)
         keys = data.get("keys") or []
         not_found = data.get("not_found") or []
         records, _ = resolve_records_by_queries(keys)
@@ -1718,7 +2481,7 @@ def load_last_batch_records(user_id: int):
         return [], []
 
 
-# ======================== بکاپ خودکار کانال و بازیابی دیتابیس (JSON) ========================
+# ======================== بکاپ خودکار کانال، بازیابی (JSON) و مهاجرت از Redis ========================
 def normalize_chat_id(raw_val):
     val = str(raw_val or "").strip()
     if not val:
@@ -1738,59 +2501,91 @@ def get_backup_config() -> dict:
         "last_backup_ts": 0.0,
         "last_backup_at": "-",
     }
-    db = get_redis()
-    if not db:
+    saved = db_get_setting(BACKUP_CONFIG_KEY)
+    if not isinstance(saved, dict):
         return default_cfg
     try:
-        raw = db.get(BACKUP_CONFIG_KEY)
-        if not raw:
-            return default_cfg
-        saved = json.loads(raw)
-        if isinstance(saved, dict):
-            merged = dict(default_cfg)
-            merged.update(saved)
-            if not merged.get("channel_id") and BACKUP_CHANNEL_ID:
-                merged["channel_id"] = BACKUP_CHANNEL_ID
-            try:
-                merged["interval_hours"] = max(1.0, float(merged.get("interval_hours") or 6))
-            except Exception:
-                merged["interval_hours"] = 6.0
-            return merged
+        merged = dict(default_cfg)
+        merged.update(saved)
+        if not merged.get("channel_id") and BACKUP_CHANNEL_ID:
+            merged["channel_id"] = BACKUP_CHANNEL_ID
+        try:
+            merged["interval_hours"] = max(1.0, float(merged.get("interval_hours") or 6))
+        except Exception:
+            merged["interval_hours"] = 6.0
+        return merged
     except Exception as e:
         logger.error(f"Error loading backup config: {e}")
     return default_cfg
 
 
 def save_backup_config(cfg: dict):
-    db = get_redis()
-    if not db:
-        return
-    try:
-        db.set(BACKUP_CONFIG_KEY, json.dumps(cfg, ensure_ascii=False))
-    except Exception as e:
-        logger.error(f"Error saving backup config: {e}")
+    db_set_setting(BACKUP_CONFIG_KEY, dict(cfg or {}))
 
 
 def export_redis_backup_dict() -> dict:
-    """استخراج کل دیتابیس ردیس با ساختار استاندارد {key: {'ttl': int, 'data': str}}."""
-    db = get_redis()
-    if not db:
-        return {}
+    """استخراج کل دیتابیس PostgreSQL با فرمت سازگار {key: {'ttl': 0, 'data': json_str}}."""
     backup_data = {}
-    for key in db.scan_iter("*"):
-        try:
-            if db.type(key) != "string":
-                continue
-            val = db.get(key)
-            if val is None:
-                continue
-            ttl = db.ttl(key)
-            backup_data[key] = {
-                "ttl": ttl if isinstance(ttl, int) and ttl > 0 else 0,
-                "data": val,
+    if not get_pg_pool():
+        return backup_data
+
+    # ۱) استخراج دسته‌ای لایسنس‌ها بدون فشار روی رم
+    after_key = ""
+    while True:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT license_key, phone_number, partner_code, partner_name,
+                           cookies, local_storage, storage_keys_count, discounts_info,
+                           total_discounts, discount_status, food_count, cab_count,
+                           market_count, created_at, extra_data
+                    FROM tapsi_licenses
+                    WHERE license_key > %s
+                    ORDER BY license_key ASC
+                    LIMIT 250
+                    """,
+                    (after_key,),
+                )
+                rows = cur.fetchall()
+        if not rows:
+            break
+        for row in rows:
+            rec = _row_to_license_dict(row, include_session=True)
+            lk = rec.get("license_key") or ""
+            if lk:
+                backup_data[f"{REDIS_PREFIX}{lk}"] = {
+                    "ttl": 0,
+                    "data": json.dumps(rec, ensure_ascii=False),
+                }
+        after_key = rows[-1][0]
+
+    # ۲) استخراج همکاران
+    for p in fetch_all_partners():
+        code_p = str(p.get("code") or "").strip().upper()
+        if code_p:
+            backup_data[f"{PARTNER_PREFIX}{code_p}"] = {
+                "ttl": 0,
+                "data": json.dumps(p, ensure_ascii=False),
             }
-        except Exception as e:
-            logger.warning(f"Skip key {key} during backup export: {e}")
+
+    # ۳) استخراج تنظیمات و آخرین بچ‌ها
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT key, value FROM tapsi_settings WHERE key <> %s",
+                    (MIGRATION_FLAG_KEY,),
+                )
+                for skey, sval in cur.fetchall():
+                    if skey:
+                        backup_data[skey] = {
+                            "ttl": 0,
+                            "data": json.dumps(sval, ensure_ascii=False),
+                        }
+    except Exception as e:
+        logger.warning(f"Error exporting settings: {e}")
+
     return backup_data
 
 
@@ -1831,7 +2626,6 @@ def _unwrap_backup_entry(raw_item):
     val = raw_item
     if isinstance(raw_item, dict):
         keys_l = {str(k).lower() for k in raw_item.keys()}
-        # ساختارهای استاندارد دامپ ردیس مثل {ttl, data} یا {type, value, ttl}
         looks_like_redis_wrapper = (
             ("data" in keys_l and keys_l <= {"data", "ttl", "pttl", "type", "key", "encoding", "expire"})
             or ("value" in keys_l and keys_l <= {"value", "ttl", "pttl", "type", "key", "encoding", "expire"})
@@ -1886,7 +2680,6 @@ def _parse_backup_text(raw_text: str):
     try:
         return json.loads(cleaned), False
     except json.JSONDecodeError:
-        # پشتیبانی از JSONL (هر خط یک آبجکت JSON)
         items = []
         for line in cleaned.splitlines():
             ln = line.strip()
@@ -1899,10 +2692,9 @@ def _parse_backup_text(raw_text: str):
 
 
 def restore_redis_backup_from_json(raw_text: str) -> dict:
-    """بازیابی هوشمند بکاپ JSON/JSONL به ردیس (پشتیبانی از تمام فرمت‌های بکاپ ردیس و لیست لایسنس‌ها)."""
-    db = get_redis()
-    if not db:
-        raise RuntimeError("دیتابیس ردیس متصل نیست.")
+    """بازیابی هوشمند تمام فرمت‌های بکاپ JSON/JSONL (ردیس قدیمی و PostgreSQL جدید) به PostgreSQL."""
+    if not get_pg_pool():
+        raise RuntimeError("دیتابیس PostgreSQL متصل نیست.")
 
     parsed, is_jsonl = _parse_backup_text(raw_text)
     restored = 0
@@ -1911,32 +2703,37 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
     skipped = 0
     mode = "jsonl" if is_jsonl else "unknown"
 
-    pipe = db.pipeline(transaction=False)
-    pending = 0
+    pending_licenses = []
+    pending_partners = []
+    pending_settings = []
 
-    def _commit(force: bool = False):
-        nonlocal pipe, pending
-        if pending >= 400 or (force and pending > 0):
-            pipe.execute()
-            pipe = db.pipeline(transaction=False)
-            pending = 0
+    def _flush(force: bool = False):
+        total_pending = len(pending_licenses) + len(pending_partners) + len(pending_settings)
+        if total_pending < 200 and not (force and total_pending > 0):
+            return
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                for obj in pending_licenses:
+                    _upsert_license_cur(cur, obj, overwrite=True)
+                for obj in pending_partners:
+                    _upsert_partner_cur(cur, obj, overwrite=True)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                for skey, sval in pending_settings:
+                    cur.execute(
+                        """
+                        INSERT INTO tapsi_settings (key, value, updated_at)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (key) DO UPDATE
+                        SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                        """,
+                        (skey, pg_extras.Json(sval), now_str),
+                    )
+        pending_licenses.clear()
+        pending_partners.clear()
+        pending_settings.clear()
 
-    def _write(rk: str, val_str: str, ttl: int = 0, kind: str = "other"):
-        nonlocal restored, restored_licenses, restored_partners, pending
-        if ttl and ttl > 0:
-            pipe.setex(rk, ttl, val_str)
-        else:
-            pipe.set(rk, val_str)
-        restored += 1
-        pending += 1
-        if kind == "license":
-            restored_licenses += 1
-        elif kind == "partner":
-            restored_partners += 1
-        _commit()
-
-    def _write_license_obj(item_dict: dict, fallback_key: str = "", ttl: int = 0) -> bool:
-        nonlocal skipped
+    def _write_license_obj(item_dict: dict, fallback_key: str = "") -> bool:
+        nonlocal restored, restored_licenses, skipped
         lic_raw = str(item_dict.get("license_key") or item_dict.get("key") or "").strip()
         norm_lic = normalize_license_key(lic_raw) if lic_raw.upper().startswith("TAPSI-") else ""
         if not norm_lic and fallback_key:
@@ -1946,12 +2743,14 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
             return False
         obj = dict(item_dict)
         obj["license_key"] = norm_lic
-        rk = f"{REDIS_PREFIX}{norm_lic}"
-        _write(rk, json.dumps(obj, ensure_ascii=False), ttl=ttl, kind="license")
+        pending_licenses.append(obj)
+        restored += 1
+        restored_licenses += 1
+        _flush()
         return True
 
-    def _write_partner_obj(item_dict: dict, fallback_key: str = "", ttl: int = 0) -> bool:
-        nonlocal skipped
+    def _write_partner_obj(item_dict: dict, fallback_key: str = "") -> bool:
+        nonlocal restored, restored_partners, skipped
         code_raw = str(item_dict.get("code") or "").strip().upper()
         if not code_raw and fallback_key:
             code_raw = _extract_partner_code_from_key(fallback_key)
@@ -1960,16 +2759,33 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
             return False
         obj = dict(item_dict)
         obj["code"] = code_raw
-        rk = f"{PARTNER_PREFIX}{code_raw}"
-        _write(rk, json.dumps(obj, ensure_ascii=False), ttl=ttl, kind="partner")
+        pending_partners.append(obj)
+        restored += 1
+        restored_partners += 1
+        _flush()
         return True
 
+    def _write_setting_obj(key_clean: str, val):
+        nonlocal restored
+        parsed_val = _safe_parse_json_dict(val)
+        if parsed_val is None:
+            if isinstance(val, str):
+                try:
+                    parsed_val = json.loads(val)
+                except Exception:
+                    parsed_val = val
+            else:
+                parsed_val = val
+        pending_settings.append((key_clean, parsed_val))
+        restored += 1
+        _flush()
+
     def _write_kv_entry(raw_key: str, raw_item):
-        nonlocal skipped
+        nonlocal restored, restored_licenses, skipped
         if not raw_key or not isinstance(raw_key, str):
             skipped += 1
             return
-        ttl, val = _unwrap_backup_entry(raw_item)
+        _, val = _unwrap_backup_entry(raw_item)
         if val is None:
             skipped += 1
             return
@@ -1977,55 +2793,51 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
         val_dict = _safe_parse_json_dict(val)
         key_clean = raw_key.strip()
 
-        # کلیدهای رسمی لایسنس یا کلیدهای قدیمی/بدون پیشوند حاوی TAPSI-...
         if key_clean.startswith(REDIS_PREFIX):
             suffix = key_clean[len(REDIS_PREFIX):].strip()
             norm_suffix = normalize_license_key(suffix)
             if val_dict is not None:
                 lic_in_val = normalize_license_key(str(val_dict.get("license_key") or norm_suffix))
                 if lic_in_val.upper().startswith("TAPSI-"):
-                    val_dict = dict(val_dict)
-                    val_dict["license_key"] = lic_in_val
-                    _write(f"{REDIS_PREFIX}{lic_in_val}", json.dumps(val_dict, ensure_ascii=False), ttl=ttl, kind="license")
+                    _write_license_obj(val_dict, fallback_key=lic_in_val)
                 else:
-                    _write(f"{REDIS_PREFIX}{norm_suffix}", json.dumps(val_dict, ensure_ascii=False), ttl=ttl, kind="license")
+                    obj = dict(val_dict)
+                    obj["license_key"] = norm_suffix
+                    pending_licenses.append(obj)
+                    restored += 1
+                    restored_licenses += 1
+                    _flush()
             else:
-                val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-                _write(f"{REDIS_PREFIX}{norm_suffix}", val_str, ttl=ttl, kind="license")
+                skipped += 1
             return
 
-        # کلیدهای رسمی همکاران
         if key_clean.startswith(PARTNER_PREFIX):
-            val_str = json.dumps(val_dict, ensure_ascii=False) if val_dict is not None else (
-                val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-            )
-            _write(key_clean, val_str, ttl=ttl, kind="partner")
+            suffix = key_clean[len(PARTNER_PREFIX):].strip().upper()
+            if val_dict is not None:
+                _write_partner_obj(val_dict, fallback_key=suffix)
+            else:
+                skipped += 1
             return
 
-        # کلیدهای لایسنس بدون پیشوند یا با پیشوند قدیمی
         lic_from_key = _extract_tapsi_license_key_from_key(key_clean)
         if lic_from_key and val_dict is not None and (_looks_like_license_dict(val_dict) or "phone_number" in val_dict):
-            _write_license_obj(val_dict, fallback_key=lic_from_key, ttl=ttl)
+            _write_license_obj(val_dict, fallback_key=lic_from_key)
             return
 
-        # کلیدهای همکار بدون پیشوند یا با پیشوند قدیمی
         partner_from_key = _extract_partner_code_from_key(key_clean)
         if partner_from_key and val_dict is not None and _looks_like_partner_dict(val_dict):
-            _write_partner_obj(val_dict, fallback_key=partner_from_key, ttl=ttl)
+            _write_partner_obj(val_dict, fallback_key=partner_from_key)
             return
 
-        # سایر کلیدهای ردیس (مثل settings و last_batch)
-        if key_clean.startswith("tapsi:") or not any(
-            k in key_clean.lower() for k in ("generated_at", "not_found")
-        ):
-            val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-            _write(key_clean, val_str, ttl=ttl, kind="other")
+        if key_clean.startswith(("tapsi:settings:", LAST_BATCH_PREFIX)):
+            _write_setting_obj(key_clean, val)
+        elif key_clean.startswith("tapsi:"):
+            _write_setting_obj(key_clean, val)
         else:
             skipped += 1
 
     if isinstance(parsed, dict):
         has_tapsi_keys = any(isinstance(k, str) and k.startswith("tapsi:") for k in parsed.keys())
-        # ۱) خروجی‌های رپ‌شده مثل {"records": [...]}, {"licenses": [...]}, {"sessions": [...]}, {"data": [...]}
         wrapper_key = None
         if not has_tapsi_keys:
             for wk in ("records", "licenses", "sessions", "items", "data", "backup"):
@@ -2050,11 +2862,9 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
         elif not has_tapsi_keys and _looks_like_license_dict(parsed) and (
             "license_key" in parsed or "cookies" in parsed
         ):
-            # ۲) تک رکورد لایسنس
             mode = "single_license"
             _write_license_obj(parsed)
         else:
-            # ۳) دامپ ردیس یا دیکشنری کلید-مقدار
             mode = "redis_dump"
             for key, item in parsed.items():
                 _write_kv_entry(key, item)
@@ -2066,7 +2876,6 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
             if not isinstance(item, dict):
                 skipped += 1
                 continue
-            # فرمت آرایه رکوردهای ردیس (مثل RedisInsight)
             if "key" in item and ("value" in item or "data" in item) and not item.get("cookies"):
                 if mode == "license_list":
                     mode = "redis_entries"
@@ -2082,7 +2891,7 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
     else:
         raise ValueError("ساختار فایل JSON نامعتبر است (باید Object یا List باشد).")
 
-    _commit(force=True)
+    _flush(force=True)
     return {
         "mode": mode,
         "restored": restored,
@@ -2092,27 +2901,208 @@ def restore_redis_backup_from_json(raw_text: str) -> dict:
     }
 
 
+def migrate_from_redis_to_postgres(force: bool = False) -> dict:
+    """مهاجرت امن و فقط-خواندنی (Read-Only روی Redis) از دیتابیس قدیمی Redis به PostgreSQL."""
+    if not db_available():
+        return {"ok": False, "error": "دیتابیس PostgreSQL متصل نیست (DATABASE_URL را بررسی کنید)."}
+
+    if not force:
+        prev = db_get_setting(MIGRATION_FLAG_KEY)
+        pg_count = count_tapsi_licenses()
+        if isinstance(prev, dict) and prev.get("done") and pg_count > 0:
+            return {
+                "ok": True,
+                "already_done": True,
+                "migrated_licenses": prev.get("migrated_licenses", 0),
+                "migrated_partners": prev.get("migrated_partners", 0),
+                "migrated_settings": prev.get("migrated_settings", 0),
+                "skipped": prev.get("skipped", 0),
+                "total_pg_licenses": pg_count,
+                "migrated_at": prev.get("migrated_at", "-"),
+            }
+
+    rdb = get_redis(force_ping=True)
+    if not rdb:
+        return {"ok": False, "error": "اتصال به Redis برقرار نشد (متغیر REDIS_URL را بررسی کنید)."}
+
+    try:
+        all_keys = list(rdb.scan_iter(match="*", count=500))
+    except Exception as e:
+        return {"ok": False, "error": f"خطا در اسکن کلیدهای Redis: {e}"}
+
+    string_keys = []
+    skipped = 0
+    for i in range(0, len(all_keys), 200):
+        chunk = all_keys[i : i + 200]
+        try:
+            pipe = rdb.pipeline(transaction=False)
+            for k in chunk:
+                pipe.type(k)
+            types = pipe.execute()
+            for k, t in zip(chunk, types):
+                if t == "string":
+                    string_keys.append(k)
+                else:
+                    skipped += 1
+        except Exception:
+            for k in chunk:
+                try:
+                    if rdb.type(k) == "string":
+                        string_keys.append(k)
+                    else:
+                        skipped += 1
+                except Exception:
+                    skipped += 1
+
+    raw_values = _chunked_mget(rdb, string_keys, chunk_size=100) if string_keys else []
+
+    migrated_licenses = 0
+    migrated_partners = 0
+    migrated_settings = 0
+    pending_licenses = []
+    pending_partners = []
+    pending_settings = []
+
+    def _flush_mig(force_flush: bool = False):
+        total_p = len(pending_licenses) + len(pending_partners) + len(pending_settings)
+        if total_p < 200 and not (force_flush and total_p > 0):
+            return
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                for obj in pending_licenses:
+                    _upsert_license_cur(cur, obj, overwrite=force)
+                for obj in pending_partners:
+                    _upsert_partner_cur(cur, obj, overwrite=force)
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                for skey, sval in pending_settings:
+                    if force:
+                        cur.execute(
+                            """
+                            INSERT INTO tapsi_settings (key, value, updated_at)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (key) DO UPDATE
+                            SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+                            """,
+                            (skey, pg_extras.Json(sval), now_str),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO tapsi_settings (key, value, updated_at)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (key) DO NOTHING
+                            """,
+                            (skey, pg_extras.Json(sval), now_str),
+                        )
+        pending_licenses.clear()
+        pending_partners.clear()
+        pending_settings.clear()
+
+    for rk, raw_val in zip(string_keys, raw_values):
+        if raw_val is None:
+            skipped += 1
+            continue
+        key_clean = str(rk).strip()
+        val_dict = _safe_parse_json_dict(raw_val)
+
+        if key_clean.startswith(REDIS_PREFIX):
+            suffix = key_clean[len(REDIS_PREFIX):].strip()
+            norm_lic = normalize_license_key(
+                str((val_dict or {}).get("license_key") or suffix)
+            )
+            if val_dict is not None and norm_lic:
+                obj = dict(val_dict)
+                obj["license_key"] = norm_lic
+                pending_licenses.append(obj)
+                migrated_licenses += 1
+            else:
+                skipped += 1
+            _flush_mig()
+            continue
+
+        if key_clean.startswith(PARTNER_PREFIX):
+            suffix = key_clean[len(PARTNER_PREFIX):].strip().upper()
+            if val_dict is not None and suffix:
+                obj = dict(val_dict)
+                obj["code"] = str(obj.get("code") or suffix).strip().upper()
+                pending_partners.append(obj)
+                migrated_partners += 1
+            else:
+                skipped += 1
+            _flush_mig()
+            continue
+
+        if key_clean.startswith(("tapsi:settings:", LAST_BATCH_PREFIX)):
+            parsed_val = val_dict
+            if parsed_val is None:
+                try:
+                    parsed_val = json.loads(raw_val)
+                except Exception:
+                    parsed_val = raw_val
+            pending_settings.append((key_clean, parsed_val))
+            migrated_settings += 1
+            _flush_mig()
+            continue
+
+        # کلیدهای قدیمی بدون پیشوند یا با پیشوند متفاوت
+        lic_from_key = _extract_tapsi_license_key_from_key(key_clean)
+        if lic_from_key and val_dict is not None and (_looks_like_license_dict(val_dict) or "phone_number" in val_dict):
+            obj = dict(val_dict)
+            obj["license_key"] = lic_from_key
+            pending_licenses.append(obj)
+            migrated_licenses += 1
+            _flush_mig()
+            continue
+
+        partner_from_key = _extract_partner_code_from_key(key_clean)
+        if partner_from_key and val_dict is not None and _looks_like_partner_dict(val_dict):
+            obj = dict(val_dict)
+            obj["code"] = partner_from_key
+            pending_partners.append(obj)
+            migrated_partners += 1
+            _flush_mig()
+            continue
+
+        skipped += 1
+
+    _flush_mig(force_flush=True)
+    total_pg = count_tapsi_licenses()
+    report = {
+        "ok": True,
+        "already_done": False,
+        "done": True,
+        "redis_keys_scanned": len(all_keys),
+        "migrated_licenses": migrated_licenses,
+        "migrated_partners": migrated_partners,
+        "migrated_settings": migrated_settings,
+        "skipped": skipped,
+        "total_pg_licenses": total_pg,
+        "migrated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    db_set_setting(MIGRATION_FLAG_KEY, report)
+    return report
+
+
 def _serialize_backup_doc(backup_dict: dict, file_tag: str) -> tuple:
     payload = json.dumps(backup_dict, ensure_ascii=False).encode("utf-8")
     if len(payload) > 15 * 1024 * 1024:
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            zf.writestr(f"tapsi_redis_backup_{file_tag}.json", payload)
-        return zbuf.getvalue(), f"tapsi_redis_backup_{file_tag}.zip"
-    return payload, f"tapsi_redis_backup_{file_tag}.json"
+            zf.writestr(f"tapsi_pg_backup_{file_tag}.json", payload)
+        return zbuf.getvalue(), f"tapsi_pg_backup_{file_tag}.zip"
+    return payload, f"tapsi_pg_backup_{file_tag}.json"
 
 
 async def send_redis_backup_to_chat(bot: Bot, target_chat_id, reason: str = "بکاپ خودکار") -> tuple:
-    """ساخت و ارسال فایل بکاپ کامل ردیس به کانال یا چت مشخص‌شده."""
-    db = await asyncio.to_thread(get_redis)
-    if not db:
-        return False, "دیتابیس ردیس متصل نیست."
+    """ساخت و ارسال فایل بکاپ کامل PostgreSQL (با فرمت سازگار JSON/ZIP) به کانال یا چت."""
+    if not await run_db(db_available):
+        return False, "دیتابیس PostgreSQL متصل نیست."
 
     chat_id = normalize_chat_id(target_chat_id)
     if not chat_id:
         return False, "آیدی کانال بکاپ تنظیم نشده است."
 
-    backup_dict = await asyncio.to_thread(export_redis_backup_dict)
+    backup_dict = await run_db(export_redis_backup_dict)
     now_dt = datetime.now()
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     file_tag = now_dt.strftime("%Y%m%d_%H%M%S")
@@ -2125,7 +3115,7 @@ async def send_redis_backup_to_chat(bot: Bot, target_chat_id, reason: str = "ب�
     doc.name = doc_name
 
     caption = (
-        "📦 <b>بکاپ کامل دیتابیس تپسی (Redis)</b>\n"
+        "📦 <b>بکاپ کامل دیتابیس تپسی (PostgreSQL)</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📌 نوع: <b>{esc(reason)}</b>\n"
         f"🔑 کل کلیدها: <code>{len(backup_dict)}</code>\n"
@@ -2147,7 +3137,7 @@ async def auto_backup_loop():
     await asyncio.sleep(20)
     while True:
         try:
-            cfg = await asyncio.to_thread(get_backup_config)
+            cfg = await run_db(get_backup_config)
             if cfg.get("enabled") and cfg.get("channel_id") and tg_application:
                 interval_sec = max(3600.0, float(cfg.get("interval_hours") or 6) * 3600.0)
                 last_ts = float(cfg.get("last_backup_ts") or 0.0)
@@ -2161,7 +3151,7 @@ async def auto_backup_loop():
                     if ok:
                         cfg["last_backup_ts"] = time.time()
                         cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        await asyncio.to_thread(save_backup_config, cfg)
+                        await run_db(save_backup_config, cfg)
                         logger.info(f"✅ بکاپ خودکار به کانال {cfg['channel_id']} ارسال شد.")
                     else:
                         logger.error(f"❌ خطا در بکاپ خودکار کانال: {msg}")
@@ -2198,7 +3188,7 @@ def kb_backup_menu(cfg: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(toggle_txt, callback_data="tapsi_backup_toggle")],
         [
             InlineKeyboardButton("📤 ارسال بکاپ به کانال الان", callback_data="tapsi_backup_send_now"),
-            InlineKeyboardButton("📦 دانلود بکاپ کامل ردیس", callback_data="tapsi_backup_download_redis"),
+            InlineKeyboardButton("📦 دانلود بکاپ کامل", callback_data="tapsi_backup_download_redis"),
         ],
         [
             InlineKeyboardButton("📢 تنظیم آیدی کانال", callback_data="tapsi_backup_set_channel_prompt"),
@@ -2292,7 +3282,7 @@ def kb_database_menu() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 اکسل (CSV)", callback_data="tapsi_export_csv"),
         ],
         [
-            InlineKeyboardButton("📦 بکاپ کامل ردیس (JSON)", callback_data="tapsi_backup_download_redis"),
+            InlineKeyboardButton("📦 بکاپ کامل (JSON)", callback_data="tapsi_backup_download_redis"),
             InlineKeyboardButton("📥 بازیابی بکاپ (JSON)", callback_data="tapsi_restore_prompt"),
         ],
         [
@@ -2449,25 +3439,30 @@ def is_admin(user_id: int) -> bool:
 
 
 def get_welcome_text() -> str:
-    db = get_redis()
-    total_licenses = count_tapsi_licenses()
-    partners = fetch_all_partners()
-    active_partners = sum(1 for p in partners if p.get("active", True))
-    proxy_cfg = get_proxy_config()
-    db_badge = "🟢 متصل" if db else "🔴 قطع (متغیر REDIS_URL را بررسی کنید)"
+    ok = db_available()
+    st = fetch_tapsi_stats() if ok else {
+        "total": 0,
+        "total_partners": 0,
+        "active_partners": 0,
+    }
+    proxy_cfg = get_proxy_config() if ok else default_proxy_config()
+    db_badge = "🟢 متصل (PostgreSQL)" if ok else "🔴 قطع (متغیر DATABASE_URL را بررسی کنید)"
     p_badge = (
         f"🟢 فعال ({len(proxy_cfg.get('proxies', []))} پروکسی | {'چرخشی' if proxy_cfg.get('mode') == 'rotate' else 'تک'})"
         if proxy_cfg.get("enabled")
         else "⚪️ خاموش"
     )
+    mig_line = ""
+    if REDIS_URL and _last_migration_report and _last_migration_report.get("ok"):
+        mig_line = f"\n📦 انتقال از Redis قدیمی: <code>{_last_migration_report.get('migrated_licenses', 0)}</code> لایسنس منتقل‌شده"
     return (
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "🚕 <b>پنل مدیریت حرفه‌ای لایسنس، تخفیف و سهمیه تپسی</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"📡 دیتابیس ردیس: <b>{esc(db_badge)}</b>\n"
+        f"📡 دیتابیس: <b>{esc(db_badge)}</b>\n"
         f"🛡 پروکسی چکر تخفیف: <b>{esc(p_badge)}</b>\n"
-        f"🗄 مجموع لایسنس‌های ثبت‌شده: <code>{total_licenses}</code>\n"
-        f"👥 کدهای اشتراک همکاران: <code>{len(partners)}</code> (فعال: <code>{active_partners}</code>)\n\n"
+        f"🗄 مجموع لایسنس‌های ثبت‌شده: <code>{st['total']}</code>\n"
+        f"👥 کدهای اشتراک همکاران: <code>{st['total_partners']}</code> (فعال: <code>{st['active_partners']}</code>){mig_line}\n\n"
         "از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
     )
 
@@ -2591,7 +3586,7 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
             )
             return
 
-        matched, not_found = await asyncio.to_thread(resolve_records_by_queries, queries)
+        matched, not_found = await run_db(resolve_records_by_queries, queries)
         if not matched:
             await safe_reply_html(
                 message,
@@ -2600,7 +3595,7 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
             )
             return
 
-        proxy_cfg = await asyncio.to_thread(get_proxy_config)
+        proxy_cfg = await run_db(get_proxy_config)
         p_info = (
             f"پروکسی ({len(proxy_cfg.get('proxies', []))} مورد)"
             if proxy_cfg.get("enabled")
@@ -2636,7 +3631,7 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
                 updated = await scan_records_discounts(
                     matched, progress_callback=on_progress, cancel_event=cancel_event
                 )
-                await asyncio.to_thread(
+                await run_db(
                     save_last_batch,
                     user_id,
                     [r.get("license_key") for r in updated if r.get("license_key")],
@@ -2675,7 +3670,8 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
             _STARTING_SCANS.discard(user_id)
 
 
-async def start_background_db_scan(message, user_id: int, records: list):
+async def start_background_db_scan(message, user_id: int, total_count: int):
+    """اسکن جریانی (Keyset Pagination) کل دیتابیس PostgreSQL با مصرف رم بسیار پایین."""
     if user_id in _STARTING_SCANS or (user_id in ACTIVE_SCANS and not ACTIVE_SCANS[user_id]["task"].done()):
         await safe_reply_html(
             message,
@@ -2686,7 +3682,7 @@ async def start_background_db_scan(message, user_id: int, records: list):
 
     _STARTING_SCANS.add(user_id)
     try:
-        proxy_cfg = await asyncio.to_thread(get_proxy_config)
+        proxy_cfg = await run_db(get_proxy_config)
         p_info = (
             f"پروکسی ({len(proxy_cfg.get('proxies', []))} مورد)"
             if proxy_cfg.get("enabled")
@@ -2694,8 +3690,8 @@ async def start_background_db_scan(message, user_id: int, records: list):
         )
         status_msg = await safe_reply_html(
             message,
-            f"⏳ <b>اسکن آنلاین کل دیتابیس تپسی آغاز شد...</b>\n\n"
-            f"📊 پیشرفت: <code>0/{len(records)}</code> (0%)\n"
+            f"⏳ <b>اسکن جریانی کل دیتابیس PostgreSQL آغاز شد...</b>\n\n"
+            f"📊 پیشرفت: <code>0/{total_count}</code> (0%)\n"
             f"🛡 مسیر اتصال: <b>{esc(p_info)}</b>\n"
             f"⚡ همزمانی: <code>{proxy_cfg.get('concurrency', 15)}</code>",
             reply_markup=kb_scan_progress(),
@@ -2703,45 +3699,89 @@ async def start_background_db_scan(message, user_id: int, records: list):
 
         cancel_event = asyncio.Event()
 
-        async def on_progress(done, total, with_d, exp_c, blk_c, err_c):
-            pct = int((done / total) * 100) if total else 100
-            text = (
-                f"⏳ <b>اسکن آنلاین دیتابیس در حال انجام است...</b>\n\n"
-                f"📊 پیشرفت: <code>{done}/{total}</code> ({pct}%)\n"
-                f"🎁 تخفیف‌دار: <code>{with_d}</code> | 🔴 منقضی: <code>{exp_c}</code> | 🟠 ۴۰۳: <code>{blk_c}</code> | ⚠️ خطا: <code>{err_c}</code>\n"
-                f"🛡 مسیر: <b>{esc(p_info)}</b>"
-            )
-            try:
-                await status_msg.edit_text(text, reply_markup=kb_scan_progress(), parse_mode="HTML")
-            except Exception:
-                pass
-
         async def runner():
             t0 = time.monotonic()
+            done_total = 0
+            with_d = 0
+            exp_c = 0
+            blk_c = 0
+            err_c = 0
+            last_progress_ts = 0.0
+            light_results = []
+            after_key = ""
+            batch_size = 40
             try:
-                updated = await scan_records_discounts(
-                    records, progress_callback=on_progress, cancel_event=cancel_event
-                )
+                while not cancel_event.is_set():
+                    batch = await run_db(fetch_license_batch_for_scan, after_key, batch_size)
+                    if not batch:
+                        break
+                    after_key = batch[-1].get("license_key") or ""
+
+                    async def on_batch_progress(b_done, b_total, b_wd, b_ex, b_bk, b_er):
+                        nonlocal last_progress_ts
+                        now_m = time.monotonic()
+                        if (now_m - last_progress_ts) < 2.2:
+                            return
+                        last_progress_ts = now_m
+                        cur_done = done_total + b_done
+                        denom = max(total_count, cur_done)
+                        pct = int((cur_done / denom) * 100) if denom else 100
+                        text = (
+                            f"⏳ <b>اسکن آنلاین دیتابیس در حال انجام است...</b>\n\n"
+                            f"📊 پیشرفت: <code>{cur_done}/{denom}</code> ({pct}%)\n"
+                            f"🎁 تخفیف‌دار: <code>{with_d + b_wd}</code> | 🔴 منقضی: <code>{exp_c + b_ex}</code> | 🟠 ۴۰۳: <code>{blk_c + b_bk}</code> | ⚠️ خطا: <code>{err_c + b_er}</code>\n"
+                            f"🛡 مسیر: <b>{esc(p_info)}</b>"
+                        )
+                        try:
+                            await status_msg.edit_text(text, reply_markup=kb_scan_progress(), parse_mode="HTML")
+                        except Exception:
+                            pass
+
+                    updated_batch = await scan_records_discounts(
+                        batch,
+                        progress_callback=on_batch_progress,
+                        cancel_event=cancel_event,
+                        proxy_cfg=proxy_cfg,
+                    )
+                    for r in updated_batch:
+                        done_total += 1
+                        di = r.get("discounts_info") or {}
+                        st = di.get("status")
+                        if st == "ok" and safe_int(di.get("total_discounts"), 0) > 0:
+                            with_d += 1
+                        elif st == "expired":
+                            exp_c += 1
+                        elif st == "blocked_403":
+                            blk_c += 1
+                        elif st != "ok":
+                            err_c += 1
+                        light_r = dict(r)
+                        light_r.pop("cookies", None)
+                        light_r.pop("local_storage", None)
+                        light_results.append(light_r)
+
+                    if not after_key:
+                        break
+
                 elapsed = round(time.monotonic() - t0, 1)
                 heading = (
                     f"گزارش کامل اسکن دیتابیس ({elapsed} ثانیه)"
                     if not cancel_event.is_set()
                     else f"اسکن دیتابیس متوقف شد ({elapsed} ثانیه)"
                 )
-                summary_html = build_summary_html(updated, heading)
+                summary_html = build_summary_html(light_results, heading)
                 try:
                     await status_msg.edit_text(summary_html, reply_markup=kb_discounts_menu("db"), parse_mode="HTML")
                 except Exception:
                     await safe_reply_html(message, summary_html, reply_markup=kb_discounts_menu("db"))
 
-                # ارسال خودکار فایل لاگ کامل پایان عملیات
                 now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-                log_txt = await asyncio.to_thread(build_scan_logs_txt, updated, "اسکن کل دیتابیس")
+                log_txt = await asyncio.to_thread(build_scan_logs_txt, light_results, "اسکن کل دیتابیس")
                 doc = io.BytesIO(log_txt.encode("utf-8"))
                 doc.name = f"Tapsi_DB_Logs_{now_tag}.txt"
                 await message.reply_document(
                     doc,
-                    caption=f"📜 <b>فایل لاگ کامل اسکن دیتابیس ({len(updated)} اکانت در {elapsed} ثانیه)</b>",
+                    caption=f"📜 <b>فایل لاگ کامل اسکن دیتابیس ({len(light_results)} اکانت در {elapsed} ثانیه)</b>",
                     parse_mode="HTML",
                 )
             finally:
@@ -2765,14 +3805,14 @@ async def start_tapsi_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     context.user_data.pop("awaiting_input", None)
-    welcome = await asyncio.to_thread(get_welcome_text)
+    welcome = await run_db(get_welcome_text)
     await safe_reply_html(update.effective_message, welcome, reply_markup=kb_tapsi_admin())
 
 
 async def proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
-    cfg = await asyncio.to_thread(get_proxy_config)
+    cfg = await run_db(get_proxy_config)
     await safe_reply_html(update.effective_message, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
 
 
@@ -2787,11 +3827,11 @@ async def set_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⚠️ فرمت پروکسی معتبر نیست.\nمثال:\n<code>/set_proxy http://user:pass@ip:port</code>",
         )
         return
-    cfg = await asyncio.to_thread(get_proxy_config)
+    cfg = await run_db(get_proxy_config)
     cfg["proxies"] = proxies
     cfg["enabled"] = True
     cfg["mode"] = "rotate" if len(proxies) > 1 else "single"
-    await asyncio.to_thread(save_proxy_config, cfg)
+    await run_db(save_proxy_config, cfg)
     await safe_reply_html(
         update.effective_message,
         f"✅ <b>{len(proxies)}</b> پروکسی ذخیره و فعال شد.\n\n" + get_proxy_menu_text(cfg),
@@ -2802,9 +3842,9 @@ async def set_proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def proxy_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
-    cfg = await asyncio.to_thread(get_proxy_config)
+    cfg = await run_db(get_proxy_config)
     cfg["enabled"] = False
-    await asyncio.to_thread(save_proxy_config, cfg)
+    await run_db(save_proxy_config, cfg)
     await safe_reply_html(
         update.effective_message,
         "⚪️ پروکسی خاموش شد (اتصال مستقیم فعال است).",
@@ -2813,7 +3853,7 @@ async def proxy_off_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def run_proxy_test(message):
-    cfg = await asyncio.to_thread(get_proxy_config)
+    cfg = await run_db(get_proxy_config)
     timeout = safe_int(cfg.get("timeout"), 8)
     proxies = cfg.get("proxies") or []
     wait_msg = await safe_reply_html(message, "🧪 در حال تست اتصال به سرور تپسی...")
@@ -2874,6 +3914,45 @@ async def stop_scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply_html(update.effective_message, "ℹ️ در حال حاضر هیچ اسکن فعالی در حال اجرا نیست.")
 
 
+async def migrate_redis_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """انتقال دستی و ایمن اطلاعات از Redis قدیمی به PostgreSQL: /migrate_redis"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not REDIS_URL:
+        await safe_reply_html(
+            update.effective_message,
+            "⚠️ متغیر محیطی <code>REDIS_URL</code> تنظیم نشده است.\n"
+            "برای انتقال دیتای قدیمی از Redis، ابتدا <code>REDIS_URL</code> را در Railway/Render نگه دارید و دوباره <code>/migrate_redis</code> را بزنید.",
+        )
+        return
+    wait_msg = await safe_reply_html(
+        update.effective_message,
+        "⏳ <b>در حال انتقال دیتابیس قدیمی Redis به PostgreSQL...</b>\n"
+        "<i>(دیتای داخل Redis دست‌نخورده باقی می‌ماند.)</i>",
+    )
+    try:
+        res = await run_db(migrate_from_redis_to_postgres, True)
+        if not res.get("ok"):
+            await wait_msg.edit_text(
+                f"❌ <b>مهاجرت ناموفق بود:</b>\n<code>{esc(res.get('error', 'خطای نامشخص'))}</code>",
+                parse_mode="HTML",
+            )
+            return
+        msg = (
+            "✅ <b>مهاجرت دستی Redis → PostgreSQL با موفقیت انجام شد!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🚕 لایسنس‌های منتقل/به‌روز‌شده: <code>{res.get('migrated_licenses', 0)}</code>\n"
+            f"👥 همکاران منتقل/به‌روز‌شده: <code>{res.get('migrated_partners', 0)}</code>\n"
+            f"⚙️ تنظیمات منتقل‌شده: <code>{res.get('migrated_settings', 0)}</code>\n"
+            f"⏭ موارد ردشده: <code>{res.get('skipped', 0)}</code>\n"
+            f"🗄 مجموع لایسنس‌های فعلی PostgreSQL: <code>{res.get('total_pg_licenses', 0)}</code>\n\n"
+            "💡 <i>دیتای داخل Redis دست‌نخورده است.</i>"
+        )
+        await wait_msg.edit_text(msg, parse_mode="HTML", reply_markup=kb_database_menu())
+    except Exception as e:
+        await wait_msg.edit_text(f"❌ خطا در مهاجرت:\n<code>{esc(e)}</code>", parse_mode="HTML")
+
+
 async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """بررسی آنلاین تخفیف یک یا چند لایسنس/شماره: /check TAPSI-XXXX-XXXX"""
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
@@ -2894,7 +3973,7 @@ async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         await execute_batch_check(update.effective_message, update.effective_user.id, raw_text)
         return
 
-    matched, _ = await asyncio.to_thread(resolve_records_by_queries, queries)
+    matched, _ = await run_db(resolve_records_by_queries, queries)
     if not matched:
         await safe_reply_html(update.effective_message, f"❌ هیچ رکوردی برای <code>{esc(queries[0])}</code> یافت نشد.")
         return
@@ -2908,18 +3987,13 @@ async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         update.effective_message,
         f"⏳ در حال بررسی آنلاین تخفیف‌های <code>{esc(rec.get('phone_number', '-'))}</code> ...",
     )
-    proxy_cfg = await asyncio.to_thread(get_proxy_config)
+    proxy_cfg = await run_db(get_proxy_config)
     di = await inspect_tapsi_account_discounts(
         rec.get("cookies", ""), rec.get("local_storage", "{}"), proxy_cfg=proxy_cfg
     )
     rec["discounts_info"] = di
-
-    def _save_rec():
-        db = get_redis()
-        if db and rec.get("license_key"):
-            db.set(f"{REDIS_PREFIX}{rec['license_key']}", json.dumps(rec, ensure_ascii=False))
-
-    await asyncio.to_thread(_save_rec)
+    if rec.get("license_key"):
+        await run_db(save_license_discounts, rec["license_key"], di)
     text = format_single_account_discounts_html(rec)
     try:
         await wait_msg.edit_text(text, reply_markup=kb_discounts_menu("db"), parse_mode="HTML")
@@ -2930,11 +4004,11 @@ async def check_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def check_all_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
-    records = await asyncio.to_thread(fetch_all_tapsi_records, True)
-    if not records:
+    total_lics = await run_db(count_tapsi_licenses)
+    if total_lics <= 0:
         await safe_reply_html(update.effective_message, "⚠️ دیتابیس خالی است!")
         return
-    await start_background_db_scan(update.effective_message, update.effective_user.id, records)
+    await start_background_db_scan(update.effective_message, update.effective_user.id, total_lics)
 
 
 async def add_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2961,34 +4035,15 @@ async def add_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply_html(update.effective_message, "⚠️ تعداد مجاز باید یک عدد صحیح مثبت باشد.")
         return
 
-    def _create():
-        db = get_redis()
-        if not db:
-            return None
-        for _ in range(10):
-            code = generate_partner_code()
-            rk = f"{PARTNER_PREFIX}{code}"
-            if not db.exists(rk):
-                partner_data = {
-                    "code": code,
-                    "name": name,
-                    "limit": limit,
-                    "used": 0,
-                    "active": True,
-                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                }
-                db.set(rk, json.dumps(partner_data, ensure_ascii=False))
-                return code
-        return False
-
-    code = await asyncio.to_thread(_create)
-    if code is None:
-        await safe_reply_html(update.effective_message, "❌ دیتابیس ردیس متصل نیست!")
+    pdata = await run_db(create_partner_record, name, limit)
+    if pdata is None:
+        await safe_reply_html(update.effective_message, "❌ دیتابیس PostgreSQL متصل نیست!")
         return
-    if code is False:
+    if pdata is False:
         await safe_reply_html(update.effective_message, "❌ خطا در ساخت کد یکتا، دوباره تلاش کنید.")
         return
 
+    code = pdata["code"]
     msg = (
         "✅ <b>کد اشتراک و مجوز تپسی با موفقیت صادر شد!</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -3023,16 +4078,7 @@ async def set_limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply_html(update.effective_message, "⚠️ سقف جدید باید یک عدد صحیح باشد.")
         return
 
-    def _update():
-        db = get_redis()
-        rk, pdata = get_partner_record(code)
-        if not rk or not pdata or not db:
-            return None
-        pdata["limit"] = new_limit
-        db.set(rk, json.dumps(pdata, ensure_ascii=False))
-        return pdata
-
-    pdata = await asyncio.to_thread(_update)
+    pdata = await run_db(update_partner_limit, code, new_limit)
     if not pdata:
         await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
         return
@@ -3058,17 +4104,7 @@ async def reset_used_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     code = context.args[0].strip().upper()
-
-    def _reset():
-        db = get_redis()
-        rk, pdata = get_partner_record(code)
-        if not rk or not pdata or not db:
-            return None
-        pdata["used"] = 0
-        db.set(rk, json.dumps(pdata, ensure_ascii=False))
-        return pdata
-
-    pdata = await asyncio.to_thread(_reset)
+    pdata = await run_db(reset_partner_used, code)
     if not pdata:
         await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
         return
@@ -3093,17 +4129,7 @@ async def block_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     code = context.args[0].strip().upper()
-
-    def _block():
-        db = get_redis()
-        rk, pdata = get_partner_record(code)
-        if not rk or not pdata or not db:
-            return None
-        pdata["active"] = False
-        db.set(rk, json.dumps(pdata, ensure_ascii=False))
-        return pdata
-
-    pdata = await asyncio.to_thread(_block)
+    pdata = await run_db(set_partner_active, code, False)
     if not pdata:
         await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
         return
@@ -3128,17 +4154,7 @@ async def unblock_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     code = context.args[0].strip().upper()
-
-    def _unblock():
-        db = get_redis()
-        rk, pdata = get_partner_record(code)
-        if not rk or not pdata or not db:
-            return None
-        pdata["active"] = True
-        db.set(rk, json.dumps(pdata, ensure_ascii=False))
-        return pdata
-
-    pdata = await asyncio.to_thread(_unblock)
+    pdata = await run_db(set_partner_active, code, True)
     if not pdata:
         await safe_reply_html(update.effective_message, f"❌ کد اشتراک <code>{esc(code)}</code> یافت نشد.")
         return
@@ -3163,15 +4179,7 @@ async def del_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     code = context.args[0].strip().upper()
-
-    def _del():
-        db = get_redis()
-        rk, pdata = get_partner_record(code)
-        if rk and db and db.delete(rk):
-            return pdata
-        return None
-
-    pdata = await asyncio.to_thread(_del)
+    pdata = await run_db(delete_partner_record, code)
     if pdata:
         await safe_reply_html(
             update.effective_message,
@@ -3196,7 +4204,7 @@ async def get_license_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     query_str = context.args[0].strip()
-    matched, _ = await asyncio.to_thread(resolve_records_by_queries, [query_str])
+    matched, _ = await run_db(resolve_records_by_queries, [query_str])
     if not matched:
         await safe_reply_html(update.effective_message, f"❌ هیچ رکوردی برای <code>{esc(query_str)}</code> یافت نشد.")
         return
@@ -3208,7 +4216,7 @@ async def get_license_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         partner_name = item.get("partner_name", "نامشخص")
         partner_code = item.get("partner_code", "-")
         di = item.get("discounts_info") or {}
-        td = safe_int(di.get("total_discounts"), 0)
+        td = safe_int(di.get("total_discounts"), safe_int(item.get("total_discounts"), 0))
 
         payload_bytes = json.dumps(item, ensure_ascii=False, indent=2).encode("utf-8")
         doc = io.BytesIO(payload_bytes)
@@ -3237,23 +4245,17 @@ async def delete_tapsi_license(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     target = context.args[0].strip()
-
-    def _del():
-        db = get_redis()
-        rk, _ = find_redis_key_for_license(target)
-        return bool(rk and db and db.delete(rk))
-
-    if await asyncio.to_thread(_del):
+    if await run_db(delete_license_record, target):
         await safe_reply_html(update.effective_message, f"✅ لایسنس <code>{esc(target)}</code> با موفقیت از دیتابیس حذف شد.")
     else:
         await safe_reply_html(update.effective_message, f"⚠️ لایسنس <code>{esc(target)}</code> در دیتابیس یافت نشد.")
 
 
 async def backup_now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """ارسال دستی بکاپ کامل ردیس به کانال تنظیم‌شده و چت فعلی: /backup"""
+    """ارسال دستی بکاپ کامل دیتابیس به کانال تنظیم‌شده یا چت فعلی: /backup"""
     if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
         return
-    cfg = await asyncio.to_thread(get_backup_config)
+    cfg = await run_db(get_backup_config)
     target_ch = cfg.get("channel_id")
     if target_ch:
         await safe_reply_html(update.effective_message, "⏳ در حال ارسال بکاپ کامل دیتابیس به کانال...")
@@ -3261,7 +4263,7 @@ async def backup_now_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if ok:
             cfg["last_backup_ts"] = time.time()
             cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            await asyncio.to_thread(save_backup_config, cfg)
+            await run_db(save_backup_config, cfg)
             await safe_reply_html(update.effective_message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(target_ch)}</code>")
         else:
             await safe_reply_html(update.effective_message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
@@ -3285,10 +4287,10 @@ async def set_backup_channel_cmd(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
     ch_id = context.args[0].strip()
-    cfg = await asyncio.to_thread(get_backup_config)
+    cfg = await run_db(get_backup_config)
     cfg["channel_id"] = ch_id
     cfg["enabled"] = True
-    await asyncio.to_thread(save_backup_config, cfg)
+    await run_db(save_backup_config, cfg)
     await safe_reply_html(
         update.effective_message,
         f"✅ کانال بکاپ خودکار روی <code>{esc(ch_id)}</code> تنظیم و فعال شد (هر <code>{int(cfg.get('interval_hours', 6))}</code> ساعت).",
@@ -3339,14 +4341,14 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state in ("proxy_set", "proxy_add"):
         proxies = await asyncio.to_thread(extract_proxies_from_text, text)
         if not proxies:
-            pcfg = await asyncio.to_thread(get_proxy_config)
+            pcfg = await run_db(get_proxy_config)
             await safe_reply_html(
                 update.effective_message,
                 "⚠️ هیچ پروکسی معتبری در متن یافت نشد.",
                 reply_markup=kb_proxy_menu(pcfg),
             )
             return
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         if state == "proxy_set":
             cfg["proxies"] = proxies
         else:
@@ -3359,7 +4361,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             cfg["proxies"] = existing
         cfg["enabled"] = True
         cfg["mode"] = "rotate" if len(cfg["proxies"]) > 1 else "single"
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await safe_reply_html(
             update.effective_message,
             f"✅ <b>{len(proxies)}</b> پروکسی ثبت شد. مجموع پروکسی‌های فعال: <code>{len(cfg['proxies'])}</code>",
@@ -3374,17 +4376,17 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "backup_set_channel":
         ch_raw = text.strip().split()[0] if text.strip() else ""
         if not ch_raw:
-            bcfg = await asyncio.to_thread(get_backup_config)
+            bcfg = await run_db(get_backup_config)
             await safe_reply_html(
                 update.effective_message,
                 "⚠️ آیدی کانال نامعتبر است.",
                 reply_markup=kb_backup_menu(bcfg),
             )
             return
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         cfg["channel_id"] = ch_raw
         cfg["enabled"] = True
-        await asyncio.to_thread(save_backup_config, cfg)
+        await run_db(save_backup_config, cfg)
         await safe_reply_html(
             update.effective_message,
             f"✅ کانال بکاپ خودکار روی <code>{esc(ch_raw)}</code> ذخیره و فعال شد.",
@@ -3405,29 +4407,9 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         limit = int(parts[-1])
         name = " ".join(parts[:-1]).strip()
 
-        def _create_partner():
-            db = get_redis()
-            if not db:
-                return None
-            for _ in range(10):
-                code_p = generate_partner_code()
-                rk = f"{PARTNER_PREFIX}{code_p}"
-                if not db.exists(rk):
-                    pdata = {
-                        "code": code_p,
-                        "name": name,
-                        "limit": limit,
-                        "used": 0,
-                        "active": True,
-                        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    db.set(rk, json.dumps(pdata, ensure_ascii=False))
-                    return pdata
-            return False
-
-        pdata = await asyncio.to_thread(_create_partner)
+        pdata = await run_db(create_partner_record, name, limit)
         if pdata is None:
-            await safe_reply_html(update.effective_message, "❌ دیتابیس ردیس متصل نیست!")
+            await safe_reply_html(update.effective_message, "❌ دیتابیس PostgreSQL متصل نیست!")
             return
         if pdata is False:
             await safe_reply_html(update.effective_message, "❌ خطا در تولید کد اشتراک یکتا، دوباره تلاش کنید.")
@@ -3448,16 +4430,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        def _update_limit():
-            db = get_redis()
-            rk, pdata = get_partner_record(code_p)
-            if not rk or not pdata or not db:
-                return None
-            pdata["limit"] = int(val_s)
-            db.set(rk, json.dumps(pdata, ensure_ascii=False))
-            return pdata
-
-        pdata = await asyncio.to_thread(_update_limit)
+        pdata = await run_db(update_partner_limit, code_p, int(val_s))
         if not pdata:
             await safe_reply_html(update.effective_message, "❌ کد همکار یافت نشد.", reply_markup=kb_back_to_main())
             return
@@ -3470,7 +4443,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not q_str:
             await safe_reply_html(update.effective_message, "⚠️ ورودی خالی است.", reply_markup=kb_database_menu())
             return
-        matched, _ = await asyncio.to_thread(resolve_records_by_queries, [q_str])
+        matched, _ = await run_db(resolve_records_by_queries, [q_str])
         if not matched:
             await safe_reply_html(
                 update.effective_message,
@@ -3485,7 +4458,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             partner_name = item.get("partner_name", "نامشخص")
             partner_code = item.get("partner_code", "-")
             di = item.get("discounts_info") or {}
-            td = safe_int(di.get("total_discounts"), 0)
+            td = safe_int(di.get("total_discounts"), safe_int(item.get("total_discounts"), 0))
             payload_bytes = json.dumps(item, ensure_ascii=False, indent=2).encode("utf-8")
             doc = io.BytesIO(payload_bytes)
             doc.name = f"{lic}_{phone}.json"
@@ -3544,7 +4517,7 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
                     if PUBLIC_BASE_URL
                     else f"\n🔑 مسیر صفحه آپلود روی دامنه سرور شما:\n<code>/restore?token={esc(token)}</code>"
                 )
-                bcfg = await asyncio.to_thread(get_backup_config)
+                bcfg = await run_db(get_backup_config)
                 await safe_reply_html(
                     update.effective_message,
                     "⚠️ <b>حجم فایل از محدودیت ۲۰ مگابایت تلگرام بیشتر است!</b>\n\n"
@@ -3560,12 +4533,12 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
 
         status_msg = await safe_reply_html(
             update.effective_message,
-            "⏳ <b>در حال بررسی و بازیابی فایل بکاپ به دیتابیس ردیس...</b>",
+            "⏳ <b>در حال بررسی و بازیابی فایل بکاپ به دیتابیس PostgreSQL...</b>",
         )
         try:
-            res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
-            total_lics = await asyncio.to_thread(count_tapsi_licenses)
-            total_partners = len(await asyncio.to_thread(fetch_all_partners))
+            res = await run_db(restore_redis_backup_from_json, raw_text)
+            total_lics = await run_db(count_tapsi_licenses)
+            total_partners = len(await run_db(fetch_all_partners))
             mode_map = {
                 "redis_dump": "بکاپ کامل ردیس (Key/TTL/Data)",
                 "license_list": "لیست لایسنس‌ها",
@@ -3629,14 +4602,14 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
     if state in ("proxy_set", "proxy_add"):
         proxies = await asyncio.to_thread(extract_proxies_from_text, raw_text)
         if not proxies:
-            pcfg = await asyncio.to_thread(get_proxy_config)
+            pcfg = await run_db(get_proxy_config)
             await safe_reply_html(
                 update.effective_message,
                 "⚠️ هیچ پروکسی معتبری در فایل یافت نشد.",
                 reply_markup=kb_proxy_menu(pcfg),
             )
             return
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         if state == "proxy_set":
             cfg["proxies"] = proxies
         else:
@@ -3649,7 +4622,7 @@ async def handle_document_input(update: Update, context: ContextTypes.DEFAULT_TY
             cfg["proxies"] = existing
         cfg["enabled"] = True
         cfg["mode"] = "rotate" if len(cfg["proxies"]) > 1 else "single"
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await safe_reply_html(
             update.effective_message,
             f"✅ <b>{len(proxies)}</b> پروکسی از فایل ذخیره شد.\n📦 مجموع پروکسی‌های فعال: <code>{len(cfg['proxies'])}</code>",
@@ -3674,7 +4647,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data_cb = query.data or ""
     now_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    # دکمه‌هایی که نباید معطل اتصال یا پاسخ ردیس شوند
+    # دکمه‌هایی که نباید معطل اتصال یا پاسخ دیتابیس شوند
     if data_cb == "tapsi_stop_scan":
         info = ACTIVE_SCANS.get(uid)
         if info and not info["task"].done():
@@ -3711,40 +4684,41 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔍 <b>مدیریت لایسنس‌ها:</b>\n"
             "• جستجو: <code>/get TAPSI-XXXX-XXXX</code> یا <code>/get 0912...</code>\n"
             "• حذف لایسنس: <code>/delete TAPSI-XXXX-XXXX</code>\n\n"
-            "📦 <b>بکاپ و بازیابی دیتابیس:</b>\n"
+            "📦 <b>بکاپ، بازیابی و مهاجرت دیتابیس:</b>\n"
             "• ارسال بکاپ دستی: <code>/backup</code>\n"
             "• تنظیم کانال بکاپ: <code>/set_backup_channel -100...</code>\n"
             "• لینک آپلود فایل حجیم: <code>/restore_link</code>\n"
+            "• انتقال دستی از ردیس قدیمی: <code>/migrate_redis</code>\n"
             "• بازیابی دیتابیس: ارسال مستقیم فایل <code>.json / .zip / .gz</code> به ربات"
         )
         await safe_edit_html(query, help_text, reply_markup=kb_back_to_main())
         return
 
-    db = await asyncio.to_thread(get_redis)
+    pg_ok = await run_db(db_available)
     if data_cb in ("tapsi_home", "tapsi_cancel_input"):
         context.user_data.pop("awaiting_input", None)
         await query.answer("لغو شد" if data_cb == "tapsi_cancel_input" else None)
-        welcome = await asyncio.to_thread(get_welcome_text)
+        welcome = await run_db(get_welcome_text)
         await safe_edit_html(query, welcome, reply_markup=kb_tapsi_admin())
         return
 
-    if not db:
-        await query.answer("❌ دیتابیس ردیس متصل نیست! متغیر REDIS_URL را بررسی کنید.", show_alert=True)
+    if not pg_ok:
+        await query.answer("❌ دیتابیس PostgreSQL متصل نیست! متغیر DATABASE_URL را بررسی کنید.", show_alert=True)
         return
 
     if data_cb == "tapsi_menu_discounts":
         await query.answer("⏳ در حال محاسبه آمار تخفیف‌ها...")
-        records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+        records = await run_db(fetch_all_tapsi_records, False)
         summary = await asyncio.to_thread(build_summary_html, records, "چکر و گزارش تخفیف‌های تپسی")
         await safe_edit_html(query, summary, reply_markup=kb_discounts_menu("db"))
         return
 
     if data_cb == "tapsi_menu_database":
         await query.answer()
-        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        total_lics = await run_db(count_tapsi_licenses)
         text = (
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "📂 <b>دیتابیس و خروجی‌های نشست تپسی</b>\n"
+            "📂 <b>دیتابیس و خروجی‌های نشست تپسی (PostgreSQL)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"🗄 کل لایسنس‌های موجود: <code>{total_lics}</code>\n"
             "نوع گزارش یا عملیات مورد نظر را انتخاب کنید:"
@@ -3755,26 +4729,26 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- بکاپ خودکار کانال و بازیابی دیتابیس ---
     if data_cb == "tapsi_backup_menu":
         await query.answer()
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
         return
 
     if data_cb == "tapsi_backup_toggle":
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         if not cfg.get("channel_id") and not cfg.get("enabled"):
             await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
             return
         cfg["enabled"] = not cfg.get("enabled", False)
-        await asyncio.to_thread(save_backup_config, cfg)
+        await run_db(save_backup_config, cfg)
         await query.answer("✅ وضعیت بکاپ خودکار تغییر کرد")
         await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
         return
 
     if data_cb in ("tapsi_backup_interval_up", "tapsi_backup_interval_down"):
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         delta = 1 if data_cb.endswith("up") else -1
         cfg["interval_hours"] = max(1, min(48, int(cfg.get("interval_hours") or 6) + delta))
-        await asyncio.to_thread(save_backup_config, cfg)
+        await run_db(save_backup_config, cfg)
         await query.answer(f"⏱ بازه بکاپ: هر {cfg['interval_hours']} ساعت")
         await safe_edit_html(query, get_backup_menu_text(cfg), reply_markup=kb_backup_menu(cfg))
         return
@@ -3809,7 +4783,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"<code>/restore?token={esc(token)}</code>\n\n"
                 "💡 آدرس سرویس Render/Railway خود را ابتدای مسیر بالا بگذارید و در مرورگر باز کنید."
             )
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         await safe_edit_html(query, txt, reply_markup=kb_backup_menu(cfg))
         return
 
@@ -3819,14 +4793,14 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit_html(
             query,
             "📥 <b>بازیابی بکاپ دیتابیس (JSON / ZIP / GZ)</b>\n\n"
-            "فایل بکاپ <code>.json</code>، <code>.zip</code> یا <code>.gz</code> خود را همینجا ارسال کنید تا تمام لایسنس‌ها و همکاران به‌صورت خودکار وارد دیتابیس ردیس شوند.\n"
-            "<i>(پشتیبانی کامل از بکاپ ردیس، لیست لایسنس‌ها، خروجی چکر تخفیف و فایل‌های JSONL)</i>",
+            "فایل بکاپ <code>.json</code>، <code>.zip</code> یا <code>.gz</code> خود را همینجا ارسال کنید تا تمام لایسنس‌ها و همکاران به‌صورت خودکار وارد دیتابیس PostgreSQL شوند.\n"
+            "<i>(پشتیبانی کامل از بکاپ ردیس قدیمی، لیست لایسنس‌ها، خروجی چکر تخفیف و فایل‌های JSONL)</i>",
             reply_markup=kb_cancel_input(),
         )
         return
 
     if data_cb == "tapsi_backup_send_now":
-        cfg = await asyncio.to_thread(get_backup_config)
+        cfg = await run_db(get_backup_config)
         if not cfg.get("channel_id"):
             await query.answer("⚠️ ابتدا آیدی کانال بکاپ را تنظیم کنید.", show_alert=True)
             return
@@ -3835,14 +4809,14 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if ok:
             cfg["last_backup_ts"] = time.time()
             cfg["last_backup_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            await asyncio.to_thread(save_backup_config, cfg)
+            await run_db(save_backup_config, cfg)
             await safe_reply_html(query.message, f"✅ {esc(msg)}\n📢 کانال: <code>{esc(cfg['channel_id'])}</code>")
         else:
             await safe_reply_html(query.message, f"❌ خطا در ارسال بکاپ به کانال:\n<code>{esc(msg)}</code>")
         return
 
     if data_cb == "tapsi_backup_download_redis":
-        await query.answer("⏳ در حال ساخت بکاپ کامل ردیس...")
+        await query.answer("⏳ در حال ساخت بکاپ کامل PostgreSQL...")
         ok, msg = await send_redis_backup_to_chat(context.bot, query.message.chat_id, reason="دانلود مستقیم بکاپ")
         if not ok:
             await safe_reply_html(query.message, f"❌ خطا در ساخت بکاپ:\n<code>{esc(msg)}</code>")
@@ -3851,65 +4825,65 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- منو و تنظیمات پروکسی ---
     if data_cb == "tapsi_proxy_menu":
         await query.answer()
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb == "tapsi_proxy_toggle":
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         if not cfg.get("proxies") and not cfg.get("enabled"):
             await query.answer("⚠️ ابتدا حداقل یک پروکسی اضافه کنید.", show_alert=True)
             return
         cfg["enabled"] = not cfg.get("enabled", False)
         if cfg["enabled"] and cfg.get("mode") == "off":
             cfg["mode"] = "rotate" if len(cfg.get("proxies", [])) > 1 else "single"
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer("✅ وضعیت پروکسی تغییر کرد")
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb in ("tapsi_proxy_mode_single", "tapsi_proxy_mode_rotate"):
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         cfg["mode"] = "single" if data_cb.endswith("single") else "rotate"
         if cfg.get("proxies"):
             cfg["enabled"] = True
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer("✅ حالت پروکسی ذخیره شد")
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb == "tapsi_proxy_toggle_fallback":
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         cfg["fallback_direct"] = not cfg.get("fallback_direct", False)
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer("✅ تنظیم Fallback ذخیره شد")
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb in ("tapsi_proxy_timeout_up", "tapsi_proxy_timeout_down"):
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         delta = 1 if data_cb.endswith("up") else -1
         cfg["timeout"] = max(3, min(30, safe_int(cfg.get("timeout"), 8) + delta))
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer(f"⏱ تایم‌اوت: {cfg['timeout']} ثانیه")
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb in ("tapsi_proxy_conc_up", "tapsi_proxy_conc_down"):
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         delta = 5 if data_cb.endswith("up") else -5
         cfg["concurrency"] = max(1, min(50, safe_int(cfg.get("concurrency"), 15) + delta))
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer(f"⚡ همزمانی: {cfg['concurrency']}")
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
 
     if data_cb == "tapsi_proxy_clear":
-        cfg = await asyncio.to_thread(get_proxy_config)
+        cfg = await run_db(get_proxy_config)
         cfg["proxies"] = []
         cfg["enabled"] = False
         cfg["mode"] = "off"
-        await asyncio.to_thread(save_proxy_config, cfg)
+        await run_db(save_proxy_config, cfg)
         await query.answer("🗑 لیست پروکسی‌ها پاک شد", show_alert=True)
         await safe_edit_html(query, get_proxy_menu_text(cfg), reply_markup=kb_proxy_menu(cfg))
         return
@@ -3936,12 +4910,12 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # --- عملیات اسکن تخفیف‌ها ---
     if data_cb == "tapsi_scan_all_discounts":
-        records = await asyncio.to_thread(fetch_all_tapsi_records, True)
-        if not records:
+        total_lics = await run_db(count_tapsi_licenses)
+        if total_lics <= 0:
             await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
             return
-        await query.answer("⚡ اسکن کل دیتابیس شروع شد...")
-        await start_background_db_scan(query.message, uid, records)
+        await query.answer("⚡ اسکن جریانی کل دیتابیس شروع شد...")
+        await start_background_db_scan(query.message, uid, total_lics)
         return
 
     if data_cb == "tapsi_batch_discounts_prompt":
@@ -3956,7 +4930,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data_cb == "tapsi_batch_rescan_discounts":
-        recs, _ = await asyncio.to_thread(load_last_batch_records, uid)
+        recs, _ = await run_db(load_last_batch_records, uid)
         if not recs:
             await query.answer("⚠️ آخرین لیست یافت نشد. لیست جدید ارسال کنید.", show_alert=True)
             return
@@ -3969,11 +4943,11 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data_cb.startswith("tapsi_out_batch_"):
             scope = "batch"
             action_key = data_cb.replace("tapsi_out_batch_", "", 1)
-            target_records, not_found = await asyncio.to_thread(load_last_batch_records, uid)
+            target_records, not_found = await run_db(load_last_batch_records, uid)
         else:
             scope = "db"
             action_key = data_cb.replace("tapsi_out_db_", "", 1)
-            target_records = await asyncio.to_thread(fetch_all_tapsi_records, False)
+            target_records = await run_db(fetch_all_tapsi_records, False)
             not_found = None
 
         if not target_records:
@@ -3986,7 +4960,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- عملیات‌های پاک‌سازی دیتابیس ---
     if data_cb == "tapsi_clear_confirm":
         await query.answer()
-        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        total_lics = await run_db(count_tapsi_licenses)
         confirm_kb = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("✅ بله، کل لایسنس‌ها پاک شوند", callback_data="tapsi_clear_execute"),
@@ -4003,16 +4977,9 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data_cb == "tapsi_clear_execute":
-        def _clear_all_licenses():
-            keys = list(db.scan_iter(match=f"{REDIS_PREFIX}*", count=500))
-            deleted = 0
-            for i in range(0, len(keys), 500):
-                deleted += db.delete(*keys[i : i + 500])
-            return deleted
-
-        deleted_count = await asyncio.to_thread(_clear_all_licenses)
+        deleted_count = await run_db(clear_all_licenses)
         await query.answer(f"✅ {deleted_count} لایسنس حذف شد.", show_alert=True)
-        welcome = await asyncio.to_thread(get_welcome_text)
+        welcome = await run_db(get_welcome_text)
         await safe_edit_html(query, welcome, reply_markup=kb_tapsi_admin())
         return
 
@@ -4022,7 +4989,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if data_cb.startswith("tapsi_partners_page_"):
             page = max(0, safe_int(data_cb.replace("tapsi_partners_page_", "", 1), 0))
         await query.answer()
-        partners = await asyncio.to_thread(fetch_all_partners)
+        partners = await run_db(fetch_all_partners)
         txt, kb = build_partners_panel(partners, page=page)
         await safe_edit_html(query, txt, reply_markup=kb)
         return
@@ -4041,7 +5008,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_partner_view_"):
         code_p = data_cb.replace("tapsi_partner_view_", "", 1).strip().upper()
-        _, pdata = await asyncio.to_thread(get_partner_record, code_p)
+        _, pdata = await run_db(get_partner_record, code_p)
         if not pdata:
             await query.answer("❌ این همکار یافت نشد.", show_alert=True)
             return
@@ -4054,12 +5021,10 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_val = 10 if data_cb.startswith("tapsi_partner_add10_") else 50
         prefix = "tapsi_partner_add10_" if add_val == 10 else "tapsi_partner_add50_"
         code_p = data_cb.replace(prefix, "", 1).strip().upper()
-        rk, pdata = await asyncio.to_thread(get_partner_record, code_p)
-        if not rk or not pdata:
+        pdata = await run_db(add_partner_limit, code_p, add_val)
+        if not pdata:
             await query.answer("❌ همکار یافت نشد.", show_alert=True)
             return
-        pdata["limit"] = int(pdata.get("limit", 0)) + add_val
-        await asyncio.to_thread(db.set, rk, json.dumps(pdata, ensure_ascii=False))
         await query.answer(f"✅ {add_val} عدد به سهمیه اضافه شد")
         txt, kb = build_partner_detail_panel(pdata)
         await safe_edit_html(query, txt, reply_markup=kb)
@@ -4079,12 +5044,10 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_partner_reset_"):
         code_p = data_cb.replace("tapsi_partner_reset_", "", 1).strip().upper()
-        rk, pdata = await asyncio.to_thread(get_partner_record, code_p)
-        if not rk or not pdata:
+        pdata = await run_db(reset_partner_used, code_p)
+        if not pdata:
             await query.answer("❌ همکار یافت نشد.", show_alert=True)
             return
-        pdata["used"] = 0
-        await asyncio.to_thread(db.set, rk, json.dumps(pdata, ensure_ascii=False))
         await query.answer("♻️ مصرف همکار صفر شد")
         txt, kb = build_partner_detail_panel(pdata)
         await safe_edit_html(query, txt, reply_markup=kb)
@@ -4092,12 +5055,10 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_partner_toggle_"):
         code_p = data_cb.replace("tapsi_partner_toggle_", "", 1).strip().upper()
-        rk, pdata = await asyncio.to_thread(get_partner_record, code_p)
-        if not rk or not pdata:
+        pdata = await run_db(toggle_partner_active, code_p)
+        if not pdata:
             await query.answer("❌ همکار یافت نشد.", show_alert=True)
             return
-        pdata["active"] = not bool(pdata.get("active", True))
-        await asyncio.to_thread(db.set, rk, json.dumps(pdata, ensure_ascii=False))
         await query.answer("🟢 فعال شد" if pdata["active"] else "🚫 مسدود شد")
         txt, kb = build_partner_detail_panel(pdata)
         await safe_edit_html(query, txt, reply_markup=kb)
@@ -4105,7 +5066,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_partner_delask_"):
         code_p = data_cb.replace("tapsi_partner_delask_", "", 1).strip().upper()
-        _, pdata = await asyncio.to_thread(get_partner_record, code_p)
+        _, pdata = await run_db(get_partner_record, code_p)
         if not pdata:
             await query.answer("❌ همکار یافت نشد.", show_alert=True)
             return
@@ -4125,11 +5086,9 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_partner_delexec_"):
         code_p = data_cb.replace("tapsi_partner_delexec_", "", 1).strip().upper()
-        rk, _ = await asyncio.to_thread(get_partner_record, code_p)
-        if rk:
-            await asyncio.to_thread(db.delete, rk)
+        await run_db(delete_partner_record, code_p)
         await query.answer("🗑 همکار حذف شد", show_alert=True)
-        partners = await asyncio.to_thread(fetch_all_partners)
+        partners = await run_db(fetch_all_partners)
         txt, kb = build_partners_panel(partners)
         await safe_edit_html(query, txt, reply_markup=kb)
         return
@@ -4147,8 +5106,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data_cb.startswith("tapsi_lic_del_"):
         lic = data_cb.replace("tapsi_lic_del_", "", 1).strip()
-        rk, _ = await asyncio.to_thread(find_redis_key_for_license, lic)
-        if rk and await asyncio.to_thread(db.delete, rk):
+        if await run_db(delete_license_record, lic):
             await query.answer("✅ لایسنس حذف شد", show_alert=True)
             await safe_reply_html(query.message, f"🗑 لایسنس <code>{esc(lic)}</code> با موفقیت حذف شد.", reply_markup=kb_database_menu())
         else:
@@ -4161,9 +5119,33 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await execute_batch_check(query.message, uid, lic)
         return
 
-    # فقط برای دکمه‌های گزارش‌گیری شناخته‌شده کل دیتابیس را بخوان
+    if data_cb == "tapsi_stats":
+        await query.answer()
+        st = await run_db(fetch_tapsi_stats)
+        top_partners_lines = [
+            f"   • {esc(k)}: <code>{v}</code> لایسنس"
+            for k, v in st["top_partners"]
+        ]
+        breakdown = "\n".join(top_partners_lines) if top_partners_lines else "   • بدون داده"
+
+        text = (
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "📊 <b>گزارش آماری دیتابیس تپسی (PostgreSQL)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"🗂 کل لایسنس‌های موجود: <code>{st['total']}</code>\n"
+            f"📱 شماره‌های یکتای شناسایی‌شده: <code>{st['unique_phones']}</code>\n"
+            f"📅 لایسنس‌های ثبت‌شده امروز: <code>{st['today_count']}</code>\n"
+            f"🎁 اکانت‌های تخفیف‌دار: <code>{st['with_discounts']}</code> (<code>{st['total_discounts']}</code> کد)\n"
+            f"👥 همکاران تعریف‌شده: <code>{st['total_partners']}</code> (فعال: <code>{st['active_partners']}</code>)\n"
+            f"🕓 آخرین ثبت: <code>{esc(st['latest_time'])}</code>\n\n"
+            "🏆 <b>عملکرد همکاران:</b>\n"
+            f"{breakdown}"
+        )
+        await safe_edit_html(query, text, reply_markup=kb_back_to_main())
+        return
+
+    # فقط برای دکمه‌های گزارش‌گیری شناخته‌شده رکوردها را بخوان
     record_actions = {
-        "tapsi_stats",
         "tapsi_list_inline",
         "tapsi_export_pairs",
         "tapsi_extract",
@@ -4176,76 +5158,36 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⚠️ این دکمه قدیمی یا نامعتبر است.", show_alert=False)
         return
 
-    need_session = data_cb in ("tapsi_extract", "tapsi_export_json")
-    records = await asyncio.to_thread(fetch_all_tapsi_records, need_session)
-
-    if data_cb == "tapsi_stats":
-        await query.answer()
-        total = len(records)
-        known_phones = {
-            r.get("phone_number")
-            for r in records
-            if r.get("phone_number") and r.get("phone_number") not in ("unknown", "نامشخص")
-        }
-        today_prefix = datetime.now().strftime("%Y-%m-%d")
-        today_count = sum(1 for r in records if str(r.get("created_at", "")).startswith(today_prefix))
-        latest_time = records[0].get("created_at", "-") if records else "بدون رکورد"
-        partners = await asyncio.to_thread(fetch_all_partners)
-        active_partners = sum(1 for p in partners if p.get("active", True))
-        ds = compute_discounts_summary(records)
-
-        partner_counts = {}
-        for r in records:
-            pn = r.get("partner_name") or "ثبت مستقیم/قدیمی"
-            partner_counts[pn] = partner_counts.get(pn, 0) + 1
-        top_partners_lines = [
-            f"   • {esc(k)}: <code>{v}</code> لایسنس"
-            for k, v in sorted(partner_counts.items(), key=lambda x: x[1], reverse=True)[:5]
-        ]
-        breakdown = "\n".join(top_partners_lines) if top_partners_lines else "   • بدون داده"
-
-        text = (
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "📊 <b>گزارش آماری دیتابیس تپسی</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"🗂 کل لایسنس‌های موجود: <code>{total}</code>\n"
-            f"📱 شماره‌های یکتای شناسایی‌شده: <code>{len(known_phones)}</code>\n"
-            f"📅 لایسنس‌های ثبت‌شده امروز: <code>{today_count}</code>\n"
-            f"🎁 اکانت‌های تخفیف‌دار: <code>{ds['with_discounts']}</code> (<code>{ds['total_discounts']}</code> کد)\n"
-            f"👥 همکاران تعریف‌شده: <code>{len(partners)}</code> (فعال: <code>{active_partners}</code>)\n"
-            f"🕓 آخرین ثبت: <code>{esc(latest_time)}</code>\n\n"
-            "🏆 <b>عملکرد همکاران:</b>\n"
-            f"{breakdown}"
-        )
-        await safe_edit_html(query, text, reply_markup=kb_back_to_main())
-
-    elif data_cb == "tapsi_list_inline":
-        if not records:
+    if data_cb == "tapsi_list_inline":
+        total_cnt = await run_db(count_tapsi_licenses)
+        if total_cnt <= 0:
             await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
             return
-
-        await query.answer()
         preview_limit = 30
+        records = await run_db(fetch_all_tapsi_records, False, preview_limit, 0)
+        await query.answer()
         lines = [
             "━━━━━━━━━━━━━━━━━━━━━━",
-            f"📋 <b>لیست لایسنس‌ها و شماره‌های تپسی ({min(len(records), preview_limit)} مورد اخیر از {len(records)})</b>",
+            f"📋 <b>لیست لایسنس‌ها و شماره‌های تپسی ({len(records)} مورد اخیر از {total_cnt})</b>",
             "━━━━━━━━━━━━━━━━━━━━━━\n",
         ]
-        for idx, r in enumerate(records[:preview_limit], start=1):
+        for idx, r in enumerate(records, start=1):
             lic = r.get("license_key", "-")
             phone = r.get("phone_number", "نامشخص")
             pname = r.get("partner_name", "")
             ptag = f" ({esc(pname)})" if pname else ""
-            td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0)
+            td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), safe_int(r.get("total_discounts"), 0))
             dtag = f" 🎁{td}" if td > 0 else ""
             lines.append(f"{idx}. 📱 <code>{esc(phone)}</code> ➔ <code>{esc(lic)}</code>{ptag}{dtag}")
-
-        if len(records) > preview_limit:
-            lines.append(f"\n💡 <i>برای مشاهده تمام {len(records)} مورد، خروجی TXT یا اکسل (CSV) را بگیرید.</i>")
-
+        if total_cnt > preview_limit:
+            lines.append(f"\n💡 <i>برای مشاهده تمام {total_cnt} مورد، خروجی TXT یا اکسل (CSV) را بگیرید.</i>")
         await safe_edit_html(query, "\n".join(lines), reply_markup=kb_database_menu())
+        return
 
-    elif data_cb == "tapsi_export_pairs":
+    need_session = data_cb in ("tapsi_extract", "tapsi_export_json")
+    records = await run_db(fetch_all_tapsi_records, need_session)
+
+    if data_cb == "tapsi_export_pairs":
         if not records:
             await query.answer("⚠️ دیتابیس خالی است!", show_alert=True)
             return
@@ -4366,7 +5308,7 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "زمان ثبت",
             ])
             for idx, r in enumerate(records, start=1):
-                td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), 0)
+                td = safe_int((r.get("discounts_info") or {}).get("total_discounts"), safe_int(r.get("total_discounts"), 0))
                 writer.writerow([
                     idx,
                     r.get("license_key", ""),
@@ -4411,8 +5353,25 @@ tg_application = None
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    global tg_application
-    await asyncio.to_thread(get_redis, True)
+    global tg_application, _last_migration_report
+    pg_ok = await run_db(init_pg_schema)
+    mig_res = None
+    if pg_ok and REDIS_URL:
+        try:
+            mig_res = await run_db(migrate_from_redis_to_postgres, False)
+            _last_migration_report = mig_res
+            if mig_res and not mig_res.get("already_done"):
+                logger.info(
+                    f"📦 مهاجرت Redis → PostgreSQL انجام شد: "
+                    f"licenses={mig_res.get('migrated_licenses', 0)}, "
+                    f"partners={mig_res.get('migrated_partners', 0)}, "
+                    f"settings={mig_res.get('migrated_settings', 0)}"
+                )
+        except Exception as e:
+            logger.error(f"❌ خطا در مهاجرت خودکار از Redis به PostgreSQL: {e}")
+    elif not DATABASE_URL:
+        logger.critical("❌ متغیر DATABASE_URL در Railway/Render تنظیم نشده است!")
+
     if TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_TOKEN != "توکن_ربات_تپسی_را_اینجا_بگذارید":
         try:
             tg_application = (
@@ -4446,6 +5405,7 @@ async def lifespan(app_instance: FastAPI):
             tg_application.add_handler(CommandHandler("backup", backup_now_cmd))
             tg_application.add_handler(CommandHandler("set_backup_channel", set_backup_channel_cmd))
             tg_application.add_handler(CommandHandler("restore_link", restore_link_cmd))
+            tg_application.add_handler(CommandHandler("migrate_redis", migrate_redis_cmd))
             tg_application.add_handler(CallbackQueryHandler(tapsi_callbacks, pattern="^tapsi_"))
             tg_application.add_handler(MessageHandler(filters.Document.ALL, handle_document_input))
             tg_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
@@ -4455,7 +5415,25 @@ async def lifespan(app_instance: FastAPI):
             await tg_application.start()
             await tg_application.updater.start_polling(drop_pending_updates=True)
             tg_application.bot_data["backup_task"] = asyncio.create_task(auto_backup_loop())
-            logger.info("🤖 ربات مدیریت تپسی، سهمیه‌بندی، چکر تخفیف و بکاپ خودکار با موفقیت استارت شد!")
+            logger.info("🤖 ربات مدیریت تپسی با دیتابیس PostgreSQL با موفقیت استارت شد!")
+
+            if mig_res and mig_res.get("ok") and not mig_res.get("already_done") and (
+                mig_res.get("migrated_licenses", 0) > 0 or mig_res.get("migrated_partners", 0) > 0
+            ):
+                m_msg = (
+                    "✅ <b>انتقال خودکار دیتابیس از Redis به PostgreSQL انجام شد!</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🚕 لایسنس‌های منتقل‌شده: <code>{mig_res.get('migrated_licenses', 0)}</code>\n"
+                    f"👥 همکاران منتقل‌شده: <code>{mig_res.get('migrated_partners', 0)}</code>\n"
+                    f"⚙️ تنظیمات منتقل‌شده: <code>{mig_res.get('migrated_settings', 0)}</code>\n"
+                    f"🗄 کل لایسنس‌های فعلی PostgreSQL: <code>{mig_res.get('total_pg_licenses', 0)}</code>\n\n"
+                    "💡 <i>دیتای داخل Redis دست‌نخورده باقی مانده است. پس از اطمینان می‌توانید REDIS_URL را حذف کنید.</i>"
+                )
+                for admin_id in ALLOWED_USER_IDS:
+                    try:
+                        await tg_application.bot.send_message(chat_id=admin_id, text=m_msg, parse_mode="HTML")
+                    except Exception:
+                        pass
         except Exception as e:
             logger.error(f"❌ خطا در استارت ربات تلگرام تپسی: {e}")
     else:
@@ -4481,6 +5459,7 @@ async def lifespan(app_instance: FastAPI):
             await tg_application.shutdown()
         except Exception:
             pass
+    reset_pg_pool()
 
 
 # ======================== وب‌سرور FastAPI ========================
@@ -4491,7 +5470,7 @@ class TapsiData(BaseModel):
     partner_code: str = ""
 
 
-app = FastAPI(title="Tapsi License, Quota & Discount API", docs_url=None, redoc_url=None, lifespan=lifespan)
+app = FastAPI(title="Tapsi License, Quota & Discount API (PostgreSQL)", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -4508,14 +5487,11 @@ def _atomic_reserve_partner_and_save_license(
     raw_storage: str,
     phone_number: str,
 ) -> tuple:
-    """رزرو اتمیک سهمیه همکار و ذخیره لایسنس با WATCH/MULTI تا در خطا سهمیه نسوزد."""
-    db = get_redis()
-    if not db:
+    """رزرو اتمیک سهمیه همکار و ذخیره لایسنس در یک تراکنش واحد PostgreSQL."""
+    if not get_pg_pool():
         return 503, {"detail": "Database unavailable"}
 
     clean_code = partner_code.strip().upper()
-    rk = f"{PARTNER_PREFIX}{clean_code}"
-
     license_key = generate_tapsi_license()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     detected_phone = extract_phone_from_session(raw_storage, raw_cookies, phone_number)
@@ -4525,72 +5501,65 @@ def _atomic_reserve_partner_and_save_license(
     except Exception:
         storage_keys_count = 1
 
-    redis_data = {
-        "license_key": license_key,
-        "phone_number": detected_phone,
-        "cookies": raw_cookies or "empty",
-        "local_storage": raw_storage or "{}",
-        "storage_keys_count": storage_keys_count,
-        "partner_code": clean_code,
-        "partner_name": "همکار",
-        "created_at": now_str,
-    }
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT name, used, quota_limit, active FROM tapsi_partners WHERE code = %s FOR UPDATE",
+                    (clean_code,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return 403, {"detail": "کد اشتراک وارد شده معتبر نیست. لطفاً کد صحیح را از مدیر دریافت کنید."}
+                partner_name, used, limit, active = row
+                if not active:
+                    return 403, {"detail": "این کد اشتراک توسط مدیریت غیرفعال یا مسدود شده است."}
+                if used >= limit:
+                    return 403, {"detail": f"سهمیه ساخت لایسنس شما به پایان رسیده است ({used}/{limit}). جهت شارژ مجدد با مدیر هماهنگ کنید."}
 
-    for _ in range(5):
-        pipe = db.pipeline()
-        try:
-            pipe.watch(rk)
-            raw_partner = pipe.get(rk)
-            if not raw_partner:
-                pipe.unwatch()
-                return 403, {"detail": "کد اشتراک وارد شده معتبر نیست. لطفاً کد صحیح را از مدیر دریافت کنید."}
-            pdata = json.loads(raw_partner)
-            if not pdata.get("active", True):
-                pipe.unwatch()
-                return 403, {"detail": "این کد اشتراک توسط مدیریت غیرفعال یا مسدود شده است."}
-            used = int(pdata.get("used", 0))
-            limit = int(pdata.get("limit", 0))
-            if used >= limit:
-                pipe.unwatch()
-                return 403, {"detail": f"سهمیه ساخت لایسنس شما به پایان رسیده است ({used}/{limit}). جهت شارژ مجدد با مدیر هماهنگ کنید."}
+                new_used = used + 1
+                cur.execute(
+                    "UPDATE tapsi_partners SET used = %s WHERE code = %s",
+                    (new_used, clean_code),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO tapsi_licenses (
+                        license_key, phone_number, partner_code, partner_name,
+                        cookies, local_storage, storage_keys_count, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        license_key,
+                        detected_phone,
+                        clean_code,
+                        partner_name or "همکار",
+                        raw_cookies or "empty",
+                        raw_storage or "{}",
+                        storage_keys_count,
+                        now_str,
+                    ),
+                )
 
-            used += 1
-            pdata["used"] = used
-            partner_name = pdata.get("name", "همکار")
-            redis_data["partner_name"] = partner_name
-
-            pipe.multi()
-            pipe.set(rk, json.dumps(pdata, ensure_ascii=False))
-            pipe.set(f"{REDIS_PREFIX}{license_key}", json.dumps(redis_data, ensure_ascii=False))
-            pipe.execute()
-
-            return 200, {
-                "license_key": license_key,
-                "phone_number": detected_phone,
-                "partner_code": clean_code,
-                "partner_name": partner_name,
-                "quota_used": used,
-                "quota_limit": limit,
-                "quota_remaining": max(0, limit - used),
-                "created_at": now_str,
-            }
-        except redis.WatchError:
-            continue
-        except Exception as e:
-            logger.error(f"Atomic license save error: {e}")
-            return 500, {"detail": "Database save error"}
-        finally:
-            try:
-                pipe.reset()
-            except Exception:
-                pass
-    return 409, {"detail": "درخواست همزمان زیاد است، لطفاً مجدداً تلاش کنید."}
+        return 200, {
+            "license_key": license_key,
+            "phone_number": detected_phone,
+            "partner_code": clean_code,
+            "partner_name": partner_name or "همکار",
+            "quota_used": new_used,
+            "quota_limit": limit,
+            "quota_remaining": max(0, limit - new_used),
+            "created_at": now_str,
+        }
+    except Exception as e:
+        logger.error(f"Atomic PostgreSQL license save error: {e}")
+        return 500, {"detail": "Database save error"}
 
 
 @app.get("/api/tapsi/partner-status/{partner_code}")
 async def check_partner_status(partner_code: str):
     """بررسی وضعیت و سهمیه باقی‌مانده کد اشتراک همکار از داخل برنامه اندروید."""
-    rk, pdata = await asyncio.to_thread(get_partner_record, partner_code)
+    rk, pdata = await run_db(get_partner_record, partner_code)
     if not rk or not pdata:
         raise HTTPException(status_code=404, detail="کد اشتراک یافت نشد")
     used = int(pdata.get("used", 0))
@@ -4624,7 +5593,7 @@ async def create_tapsi_license(data: TapsiData):
             detail="اطلاعات نشست خالی است؛ ابتدا وارد حساب تپسی و سوپرمارکت شوید.",
         )
 
-    status_code, info = await asyncio.to_thread(
+    status_code, info = await run_db(
         _atomic_reserve_partner_and_save_license,
         partner_code,
         raw_cookies,
@@ -4655,7 +5624,7 @@ async def create_tapsi_license(data: TapsiData):
                     f"👤 سازنده: <code>{esc(partner_name)}</code> (<code>{esc(partner_code)}</code>)\n"
                     f"📊 سهمیه مصرف‌شده: <code>{quota_used}/{quota_limit}</code> (باقی‌مانده: <code>{quota_remaining}</code>)\n"
                     f"⏰ زمان ثبت: <code>{esc(now_str)}</code>\n\n"
-                    "✅ اطلاعات نشست و کوکی‌ها با موفقیت در ردیس ذخیره شد."
+                    "✅ اطلاعات نشست و کوکی‌ها با موفقیت در PostgreSQL ذخیره شد."
                 )
                 await bot.send_message(chat_id=admin_id, text=msg, parse_mode="HTML")
             except Exception as e:
@@ -4678,18 +5647,16 @@ async def create_tapsi_license(data: TapsiData):
 @app.get("/api/tapsi/check-discounts/{license_key}")
 async def api_check_license_discounts(license_key: str):
     """بررسی آنلاین تخفیف‌های یک لایسنس مشخص از طریق API."""
-    db = await asyncio.to_thread(get_redis)
-    if not db:
+    if not await run_db(db_available):
         raise HTTPException(status_code=503, detail="Database unavailable")
-    rk, raw = await asyncio.to_thread(find_redis_key_for_license, license_key)
-    if not rk or not raw:
-        raise HTTPException(status_code=404, detail="License not found")
-    rec = _safe_parse_json_dict(raw)
+    rec = await run_db(fetch_license_record, license_key, True)
     if not rec:
-        raise HTTPException(status_code=500, detail="Corrupt license record")
-    di = await inspect_tapsi_account_discounts(rec.get("cookies", ""), rec.get("local_storage", "{}"))
-    rec["discounts_info"] = di
-    await asyncio.to_thread(db.set, rk, json.dumps(rec, ensure_ascii=False))
+        raise HTTPException(status_code=404, detail="License not found")
+    proxy_cfg = await run_db(get_proxy_config)
+    di = await inspect_tapsi_account_discounts(
+        rec.get("cookies", ""), rec.get("local_storage", "{}"), proxy_cfg=proxy_cfg
+    )
+    await run_db(save_license_discounts, rec.get("license_key"), di)
     return JSONResponse(content={"success": True, "license_key": rec.get("license_key"), "discounts_info": di})
 
 
@@ -4699,16 +5666,12 @@ async def get_tapsi_license(license_key: str):
     clean_key = (license_key or "").strip()
     if not clean_key.lower().startswith("tapsi-"):
         raise HTTPException(status_code=400, detail="Invalid license format")
-    db = await asyncio.to_thread(get_redis)
-    if not db:
+    if not await run_db(db_available):
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    _, raw = await asyncio.to_thread(find_redis_key_for_license, clean_key)
-    if not raw:
-        raise HTTPException(status_code=404, detail="License not found")
-    rec = _safe_parse_json_dict(raw)
+    rec = await run_db(fetch_license_record, clean_key, True)
     if not rec:
-        raise HTTPException(status_code=500, detail="Corrupt license record")
+        raise HTTPException(status_code=404, detail="License not found")
 
     return JSONResponse(content={"success": True, "data": rec})
 
@@ -4728,7 +5691,7 @@ async def restore_backup_page(token: str = ""):
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>بازیابی بکاپ دیتابیس تپسی</title>
+<title>بازیابی بکاپ دیتابیس تپسی (PostgreSQL)</title>
 <style>
   body{{font-family:tahoma,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
   .card{{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;max-width:480px;width:100%;box-shadow:0 10px 30px rgba(0,0,0,.4)}}
@@ -4742,8 +5705,8 @@ async def restore_backup_page(token: str = ""):
 </head>
 <body>
 <div class="card">
-  <h2>📦 بازیابی بکاپ دیتابیس تپسی</h2>
-  <p>فایل بکاپ <b>.json</b>، <b>.zip</b> یا <b>.gz</b> خود را انتخاب کنید (بدون محدودیت حجم ۲۰ مگابایت تلگرام):</p>
+  <h2>📦 بازیابی بکاپ دیتابیس تپسی (PostgreSQL)</h2>
+  <p>فایل بکاپ <b>.json</b>، <b>.zip</b> یا <b>.gz</b> (حتی بکاپ‌های قدیمی Redis) را انتخاب کنید:</p>
   <input id="fileInput" type="file" accept=".json,.zip,.gz">
   <button id="uploadBtn" onclick="uploadBackup()">🚀 شروع آپلود و بازیابی</button>
   <div id="status"></div>
@@ -4758,7 +5721,7 @@ async function uploadBackup() {{
   btn.disabled = true;
   st.style.display = 'block';
   st.style.color = '#fbbf24';
-  st.textContent = '⏳ در حال آپلود فایل (' + (file.size/1024/1024).toFixed(2) + ' MB) و وارد کردن به دیتابیس ردیس... لطفاً صفحه را نبندید.';
+  st.textContent = '⏳ در حال آپلود فایل (' + (file.size/1024/1024).toFixed(2) + ' MB) و وارد کردن به PostgreSQL... لطفاً صفحه را نبندید.';
   try {{
     const res = await fetch('/api/tapsi/restore-upload?token={esc(token)}&filename=' + encodeURIComponent(file.name), {{
       method: 'POST',
@@ -4800,8 +5763,8 @@ async def api_restore_upload(request: Request, token: str = "", filename: str = 
         raise HTTPException(status_code=400, detail="فایل خالی است.")
     try:
         raw_text = await asyncio.to_thread(extract_json_text_from_bytes, raw_bytes, filename)
-        res = await asyncio.to_thread(restore_redis_backup_from_json, raw_text)
-        total_lics = await asyncio.to_thread(count_tapsi_licenses)
+        res = await run_db(restore_redis_backup_from_json, raw_text)
+        total_lics = await run_db(count_tapsi_licenses)
         return JSONResponse(content={
             "success": True,
             "mode": res["mode"],
@@ -4817,14 +5780,17 @@ async def api_restore_upload(request: Request, token: str = "", filename: str = 
 
 @app.get("/health")
 async def health_check():
-    db = await asyncio.to_thread(get_redis)
-    db_status = "connected" if db else "disconnected"
-    bot_status = "running" if tg_application else "stopped"
+    ok = await run_db(db_available)
+    total_lics = await run_db(count_tapsi_licenses) if ok else 0
     return {
         "status": "ok",
         "service": "tapsi-license-discount-manager",
-        "database": db_status,
-        "bot": bot_status,
+        "database_engine": "postgresql",
+        "database": "connected" if ok else "disconnected",
+        "licenses": total_lics,
+        "redis_migration_configured": bool(REDIS_URL),
+        "last_migration": _last_migration_report,
+        "bot": "running" if tg_application else "stopped",
     }
 
 
