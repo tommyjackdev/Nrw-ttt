@@ -1,6 +1,7 @@
 
 # -*- coding: utf-8 -*-
 import asyncio
+import base64
 import csv
 import gzip
 import html
@@ -116,6 +117,8 @@ except ValueError:
 # --- اندپوینت رسمی مرکز تخفیف وب‌اپلیکیشن تپسی ---
 TAPSI_DISCOUNTS_URL = "https://api.tapsi.cab/api/v3/superApp/discountCenter/getDiscounts"
 TAPSI_OPENID_TEST_URL = "https://api.tapsi.cab/api/v2/user/sso/.well-known/openid-configuration"
+TAPSI_TOKEN_URL = "https://arapi.tapsi.cab/api/v2.1/user/sso/token"
+TAPSI_OIDC_ISSUER = "https://accounts-api.tapsi.ir/api/v1/sso-user/oidc"
 
 TAPSI_CATEGORY_LABELS = {
     "TAPSI_CAB": "خودرو",
@@ -890,23 +893,31 @@ def save_license_discounts(license_key: str, discounts_info: dict) -> bool:
 
 
 def batch_save_license_discounts(items: list):
-    """به‌روزرسانی فقط ستون‌های تخفیف در PostgreSQL بدون بازنویسی cookies/local_storage."""
+    """به‌روزرسانی ستون‌های تخفیف در PostgreSQL و در صورت تمدید توکن، ذخیره کوکی جدید."""
     if not items or not get_pg_pool():
         return
     rows = []
+    cookie_rows = []
     for lic_key, di in items:
         if not lic_key:
             continue
-        total_d, status_d, food_c, cab_c, market_c = _discount_counts_from_info(di)
+        norm_key = normalize_license_key(lic_key)
+        clean_di = dict(di) if isinstance(di, dict) else None
+        new_cookies = None
+        if isinstance(clean_di, dict):
+            new_cookies = clean_di.pop("_updated_cookies", None)
+        total_d, status_d, food_c, cab_c, market_c = _discount_counts_from_info(clean_di)
         rows.append((
-            pg_extras.Json(di) if isinstance(di, dict) else None,
+            pg_extras.Json(clean_di) if isinstance(clean_di, dict) else None,
             total_d,
             status_d,
             food_c,
             cab_c,
             market_c,
-            normalize_license_key(lic_key),
+            norm_key,
         ))
+        if isinstance(new_cookies, str) and new_cookies.strip():
+            cookie_rows.append((new_cookies.strip(), norm_key))
     if not rows:
         return
     try:
@@ -927,6 +938,13 @@ def batch_save_license_discounts(items: list):
                     rows,
                     page_size=50,
                 )
+                if cookie_rows:
+                    pg_extras.execute_batch(
+                        cur,
+                        "UPDATE tapsi_licenses SET cookies = %s WHERE license_key = %s",
+                        cookie_rows,
+                        page_size=50,
+                    )
     except Exception as e:
         logger.error(f"PostgreSQL batch discount update error: {e}")
 
@@ -954,6 +972,49 @@ def fetch_license_batch_for_scan(after_key: str = "", batch_size: int = 40) -> l
                 return [_row_to_license_dict(r, include_session=True) for r in cur.fetchall()]
     except Exception as e:
         logger.error(f"Error fetching scan batch after {after_key}: {e}")
+        return []
+
+
+def count_expired_tapsi_licenses() -> int:
+    if not get_pg_pool():
+        return 0
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) FROM tapsi_licenses WHERE discount_status IN ('expired', '', 'error', 'blocked_403')"
+                )
+                row = cur.fetchone()
+                return int(row[0] or 0) if row else 0
+    except Exception as e:
+        logger.error(f"Error counting expired licenses: {e}")
+        return 0
+
+
+def fetch_expired_license_batch_for_scan(after_key: str = "", batch_size: int = 40) -> list:
+    if not get_pg_pool():
+        return []
+    limit = max(1, min(200, safe_int(batch_size, 40)))
+    try:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT license_key, phone_number, partner_code, partner_name,
+                           cookies, local_storage, storage_keys_count, discounts_info,
+                           total_discounts, discount_status, food_count, cab_count,
+                           market_count, created_at, extra_data
+                    FROM tapsi_licenses
+                    WHERE license_key > %s
+                      AND discount_status IN ('expired', '', 'error', 'blocked_403')
+                    ORDER BY license_key ASC
+                    LIMIT %s
+                    """,
+                    (after_key or "", limit),
+                )
+                return [_row_to_license_dict(r, include_session=True) for r in cur.fetchall()]
+    except Exception as e:
+        logger.error(f"Error fetching expired scan batch after {after_key}: {e}")
         return []
 
 
@@ -1244,52 +1305,190 @@ def normalize_iran_phone(raw_phone: str) -> str:
     return ""
 
 
-def extract_phone_from_session(
-    local_storage_str: str, cookies_str: str = "", provided_phone: str = "unknown"
-) -> str:
-    norm_provided = normalize_iran_phone(provided_phone)
-    if norm_provided:
-        return norm_provided
+def _decode_jwt_payload(token: str) -> dict:
+    """دیکد ایمن payload از JWT استاندارد ۳ بخشی (Header.Payload.Signature)."""
+    if not token or not isinstance(token, str):
+        return {}
+    s = token.strip()
+    if s.lower().startswith("bearer "):
+        s = s[7:].strip()
+    parts = s.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        payload_b64 = parts[1]
+        pad = "=" * ((4 - len(payload_b64) % 4) % 4)
+        raw = base64.urlsafe_b64decode(payload_b64 + pad)
+        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
 
+
+def _is_valid_tapsi_oidc_jwt(token: str) -> bool:
+    """بررسی اینکه توکن دقیقاً JWT سه‌بخشی معتبر صادرشده از SSO تپسی است (نه cerberus یا JWE)."""
+    payload = _decode_jwt_payload(token)
+    if not payload:
+        return False
+    iss = str(payload.get("iss") or "").lower()
+    if "cerberus.membership" in iss:
+        return False
+    if iss and ("tapsi" in iss or "sso-user" in iss):
+        return True
+    return "global_user_id" in payload or "sub" in payload
+
+
+def extract_tapsi_identity_from_session(
+    local_storage_str: str, cookies_str: str = "", provided_phone: str = "unknown"
+) -> dict:
+    """استخراج دقیق شماره واقعی، global_user_id و وضعیت انقضای accessToken/refreshToken از نشست."""
+    jar = _parse_cookie_pairs(cookies_str)
+    real_phone = ""
+    global_user_id = ""
+    full_name = ""
+
+    # ۱) بررسی کوکی user (دقیق‌ترین منبع شماره و شناسه کاربر)
+    raw_user_cookie = jar.get("user") or jar.get("USER") or ""
+    if raw_user_cookie:
+        for cand_str in (raw_user_cookie, urllib.parse.unquote(raw_user_cookie)):
+            try:
+                uobj = json.loads(cand_str)
+                if isinstance(uobj, dict):
+                    for pk in ("mobilePhone", "phoneNumber", "cellphone", "phone", "mobile", "msisdn"):
+                        if uobj.get(pk):
+                            p = normalize_iran_phone(str(uobj[pk]))
+                            if p:
+                                real_phone = p
+                                break
+                    for ik in ("global_user_id", "globalUserId", "id", "userId", "user_id"):
+                        val = uobj.get(ik)
+                        if val is not None and str(val).strip().isdigit():
+                            global_user_id = str(val).strip()
+                            break
+                    fn = str(uobj.get("name") or uobj.get("fullName") or "").strip()
+                    if fn:
+                        full_name = fn
+                    break
+            except Exception:
+                pass
+
+    # ۲) بررسی JWTهای موجود در کوکی (accessToken، refreshToken، token، tokenMS)
+    access_token = ""
+    refresh_token = ""
+    access_exp = 0
+    refresh_exp = 0
+
+    for k, v in jar.items():
+        kl = k.lower()
+        if kl in ("accesstoken", "access_token", "tapsi_access_token") and _is_valid_tapsi_oidc_jwt(v):
+            access_token = v
+            pl = _decode_jwt_payload(v)
+            access_exp = safe_int(pl.get("exp"), 0)
+            if not global_user_id:
+                gid = pl.get("global_user_id") or pl.get("sub")
+                if gid is not None and str(gid).strip():
+                    global_user_id = str(gid).strip()
+            if not real_phone:
+                for pk in ("phone_number", "mobilePhone", "cellphone", "phone", "mobile"):
+                    if pl.get(pk):
+                        p = normalize_iran_phone(str(pl[pk]))
+                        if p:
+                            real_phone = p
+                            break
+        elif kl in ("refreshtoken", "refresh_token", "tapsi_refresh_token"):
+            pl = _decode_jwt_payload(v)
+            if pl and "cerberus.membership" not in str(pl.get("iss") or "").lower():
+                refresh_token = v
+                refresh_exp = safe_int(pl.get("exp"), 0)
+                if not global_user_id:
+                    gid = pl.get("global_user_id") or pl.get("sub")
+                    if gid is not None and str(gid).strip():
+                        global_user_id = str(gid).strip()
+        elif kl in ("token", "tokenms"):
+            pl = _decode_jwt_payload(v)
+            if pl and not real_phone:
+                for pk in ("mobilePhone", "phoneNumber", "cellphone", "phone", "mobile", "username", "sub"):
+                    if pl.get(pk):
+                        p = normalize_iran_phone(str(pl[pk]))
+                        if p:
+                            real_phone = p
+                            break
+
+    # ۳) بررسی LocalStorage
     priority_keys = (
+        "mobilephone",
         "cellphone",
         "phone",
         "mobile",
         "phone_number",
-        "phoneNumber",
+        "phonenumber",
         "username",
         "msisdn",
         "user_phone",
     )
-    if local_storage_str:
+    if local_storage_str and (not real_phone or not global_user_id):
         try:
             parsed = json.loads(local_storage_str)
             if isinstance(parsed, dict):
                 for k, v in parsed.items():
-                    if any(pk in str(k).lower() for pk in priority_keys):
+                    if not real_phone and any(pk in str(k).lower() for pk in priority_keys):
                         candidate = normalize_iran_phone(str(v))
                         if candidate:
-                            return candidate
+                            real_phone = candidate
                     if isinstance(v, str) and (v.startswith("{") or v.startswith("[")):
                         try:
                             inner = json.loads(v)
                             if isinstance(inner, dict):
-                                for ik, iv in inner.items():
-                                    if any(pk in str(ik).lower() for pk in priority_keys):
-                                        candidate = normalize_iran_phone(str(iv))
-                                        if candidate:
-                                            return candidate
+                                if not real_phone:
+                                    for ik, iv in inner.items():
+                                        if any(pk in str(ik).lower() for pk in priority_keys):
+                                            candidate = normalize_iran_phone(str(iv))
+                                            if candidate:
+                                                real_phone = candidate
+                                                break
+                                if not global_user_id:
+                                    for ik in ("global_user_id", "globalUserId", "userId", "id"):
+                                        iv = inner.get(ik)
+                                        if iv is not None and str(iv).strip().isdigit():
+                                            global_user_id = str(iv).strip()
+                                            break
                         except Exception:
                             pass
         except Exception:
             pass
 
-    combined = f"{local_storage_str or ''} {cookies_str or ''}"
-    matches = re.findall(r"(?:\+98|0098|98|0)?(9\d{9})\b", combined)
-    if matches:
-        return "0" + matches[0]
+    # ۴) جستجوی regex در کوکی user و localStorage (فقط در صورت نبودن شماره)
+    if not real_phone:
+        search_blob = f"{urllib.parse.unquote(raw_user_cookie)} {local_storage_str or ''}"
+        matches = re.findall(r"(?:\+98|0098|98|0)?(9\d{9})\b", search_blob)
+        if matches:
+            real_phone = "0" + matches[0]
 
-    return provided_phone if provided_phone and provided_phone != "unknown" else "نامشخص"
+    # ۵) آخرین اولویت: شماره ارسالی از کلاینت (تا شماره ثابت/کش‌شده شماره واقعی را خراب نکند)
+    if not real_phone:
+        norm_provided = normalize_iran_phone(provided_phone)
+        if norm_provided:
+            real_phone = norm_provided
+
+    now_ts = int(time.time())
+    return {
+        "phone_number": real_phone or (provided_phone if provided_phone and provided_phone != "unknown" else "نامشخص"),
+        "global_user_id": global_user_id,
+        "full_name": full_name,
+        "has_access_token": bool(access_token),
+        "has_refresh_token": bool(refresh_token),
+        "access_exp": access_exp,
+        "refresh_exp": refresh_exp,
+        "access_expired": bool(access_exp and access_exp <= now_ts + 30),
+        "refresh_valid": bool(refresh_token and (refresh_exp == 0 or refresh_exp > now_ts + 60)),
+    }
+
+
+def extract_phone_from_session(
+    local_storage_str: str, cookies_str: str = "", provided_phone: str = "unknown"
+) -> str:
+    ident = extract_tapsi_identity_from_session(local_storage_str, cookies_str, provided_phone)
+    return ident.get("phone_number") or "نامشخص"
 
 
 def extract_queries_from_input(raw_text: str) -> list:
@@ -1586,25 +1785,102 @@ def _extract_token_from_local_storage(local_storage_str: str) -> str:
     return ""
 
 
+def _extract_refresh_token_from_local_storage(local_storage_str: str) -> str:
+    raw = (local_storage_str or "").strip()
+    if not raw or raw == "{}":
+        return ""
+    found = []
+
+    def walk(obj, depth=0):
+        if depth > 5 or obj is None or found:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if isinstance(v, str):
+                    vs = v.strip()
+                    if any(rk in kl for rk in ("refreshtoken", "refresh_token", "tapsi_refresh_token")):
+                        if 20 <= len(vs) <= 4096 and not vs.startswith(("{", "[")):
+                            found.append(vs)
+                            return
+                    if (vs.startswith("{") and vs.endswith("}")) or (vs.startswith("[") and vs.endswith("]")):
+                        try:
+                            walk(json.loads(vs), depth + 1)
+                        except Exception:
+                            pass
+                elif isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:30]:
+                walk(item, depth + 1)
+
+    try:
+        walk(json.loads(raw))
+    except Exception:
+        pass
+    return found[0] if found else ""
+
+
+def _build_updated_cookies_string(cookies_str: str, new_access: str = "", new_refresh: str = "") -> str:
+    """به‌روزرسانی accessToken و refreshToken داخل رشته کوکی با حفظ فرمت و سایر کوکی‌ها."""
+    jar = _parse_cookie_pairs(cookies_str)
+    if new_access:
+        jar["accessToken"] = new_access
+    if new_refresh:
+        jar["refreshToken"] = new_refresh
+    return "; ".join(f"{k}={v}" for k, v in jar.items() if k and v is not None)
+
+
 def extract_tapsi_auth_from_session(cookies_str: str, local_storage_str: str = "") -> dict:
-    """ساخت هدر Cookie و استخراج توکن احتمالی برای تماس با API مرکز تخفیف تپسی."""
+    """ساخت هدر Cookie و استخراج توکن معتبر OIDC (و refreshToken) برای API مرکز تخفیف تپسی."""
     jar = _parse_cookie_pairs(cookies_str)
     access_token = ""
+    refresh_token = ""
+
     for k, v in jar.items():
-        if k.lower() in ("accesstoken", "access_token", "tapsi_access_token"):
+        kl = k.lower()
+        if kl in ("accesstoken", "access_token", "tapsi_access_token") and _is_valid_tapsi_oidc_jwt(v):
             access_token = v
-            break
+        elif kl in ("refreshtoken", "refresh_token", "tapsi_refresh_token"):
+            pl = _decode_jwt_payload(v)
+            if not pl or "cerberus.membership" not in str(pl.get("iss") or "").lower():
+                refresh_token = v
 
     if not access_token:
-        access_token = _extract_token_from_local_storage(local_storage_str)
-        if access_token and "accessToken" not in jar:
+        ls_tok = _extract_token_from_local_storage(local_storage_str)
+        if ls_tok and _is_valid_tapsi_oidc_jwt(ls_tok):
+            access_token = ls_tok
             jar["accessToken"] = access_token
 
-    cookie_header = "; ".join(f"{k}={v}" for k, v in jar.items() if k and v is not None)
+    if not refresh_token:
+        ls_rt = _extract_refresh_token_from_local_storage(local_storage_str)
+        if ls_rt:
+            refresh_token = ls_rt
+            jar["refreshToken"] = refresh_token
+
+    # حذف کوکی‌های اشتباه cerberus (token / tokenMS) از هدر ارسالی به superApp در صورت وجود accessToken
+    send_jar = dict(jar)
+    if access_token:
+        for bad_k in ("token", "tokenMS"):
+            if bad_k in send_jar:
+                pl = _decode_jwt_payload(send_jar[bad_k])
+                if "cerberus.membership" in str(pl.get("iss") or "").lower():
+                    send_jar.pop(bad_k, None)
+
+    now_ts = int(time.time())
+    access_pl = _decode_jwt_payload(access_token) if access_token else {}
+    refresh_pl = _decode_jwt_payload(refresh_token) if refresh_token else {}
+    access_exp = safe_int(access_pl.get("exp"), 0)
+    refresh_exp = safe_int(refresh_pl.get("exp"), 0)
+
+    cookie_header = "; ".join(f"{k}={v}" for k, v in send_jar.items() if k and v is not None)
     return {
         "cookie_header": cookie_header,
         "access_token": access_token,
-        "cookies_count": len(jar),
+        "refresh_token": refresh_token,
+        "access_expired": bool(access_exp and access_exp <= now_ts + 30),
+        "refresh_valid": bool(refresh_token and (refresh_exp == 0 or refresh_exp > now_ts + 60)),
+        "cookies_count": len(send_jar),
     }
 
 
@@ -1913,17 +2189,167 @@ def parse_tapsi_discounts_payload(payload: dict) -> dict:
     }
 
 
+async def refresh_tapsi_access_token(
+    cookies_str: str,
+    refresh_token: str,
+    timeout: int = 8,
+    proxy_url: str = "",
+    clients_pool: dict = None,
+) -> dict:
+    """تلاش برای تمدید خودکار accessToken با استفاده از refreshToken معتبر از طریق اندپوینت SSO تپسی."""
+    if not refresh_token:
+        return {"ok": False, "error": "no_refresh_token"}
+
+    jar = _parse_cookie_pairs(cookies_str)
+    jar["refreshToken"] = refresh_token
+    cookie_header = "; ".join(f"{k}={v}" for k, v in jar.items() if k and v is not None)
+
+    base_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://app.tapsi.cab",
+        "Referer": "https://app.tapsi.cab/",
+        "x-agent": "v2.2|passenger|WEB|9.6.1||10|||||||||||||||",
+        "Cookie": cookie_header,
+    }
+
+    def _extract_tokens_from_response(resp_obj, resp_json: dict) -> tuple:
+        new_acc = ""
+        new_ref = ""
+        # ۱) از بدنه JSON (شامل data یا سطح اول)
+        sources = []
+        if isinstance(resp_json, dict):
+            sources.append(resp_json)
+            if isinstance(resp_json.get("data"), dict):
+                sources.append(resp_json["data"])
+            if isinstance(resp_json.get("result"), dict):
+                sources.append(resp_json["result"])
+        for src in sources:
+            for k in ("access_token", "accessToken", "token"):
+                val = src.get(k)
+                if isinstance(val, str) and _is_valid_tapsi_oidc_jwt(val):
+                    new_acc = val.strip()
+                    break
+            for k in ("refresh_token", "refreshToken"):
+                val = src.get(k)
+                if isinstance(val, str) and len(val.strip()) > 20:
+                    new_ref = val.strip()
+                    break
+
+        # ۲) از هدر Set-Cookie (در صورتی که تپسی توکن جدید را داخل کوکی برگرداند)
+        if resp_obj is not None:
+            try:
+                set_cookies = resp_obj.headers.get_list("set-cookie")
+            except Exception:
+                sc = resp_obj.headers.get("set-cookie", "")
+                set_cookies = [sc] if sc else []
+            for sc in set_cookies:
+                m_acc = re.search(r"(?:^|[,;\s])accessToken=([^;,\s]+)", sc)
+                if m_acc and _is_valid_tapsi_oidc_jwt(m_acc.group(1)):
+                    new_acc = m_acc.group(1).strip()
+                m_ref = re.search(r"(?:^|[,;\s])refreshToken=([^;,\s]+)", sc)
+                if m_ref and len(m_ref.group(1).strip()) > 20:
+                    new_ref = m_ref.group(1).strip()
+        return new_acc, new_ref
+
+    attempts = [
+        ("json", {"grant_type": "refresh_token", "refresh_token": refresh_token}),
+        ("form", {"grant_type": "refresh_token", "refresh_token": refresh_token}),
+        ("json", {"refreshToken": refresh_token}),
+    ]
+
+    last_err = ""
+    try:
+        import httpx
+
+        owned_client = None
+        client = None
+        if clients_pool is not None:
+            client = await _get_pooled_async_client(clients_pool, proxy_url, timeout)
+        if client is None:
+            t_obj = httpx.Timeout(float(timeout), connect=min(float(timeout), 4.0))
+            stateless_jar = http.cookiejar.CookieJar(
+                policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+            )
+            kwargs = {
+                "timeout": t_obj,
+                "verify": False,
+                "follow_redirects": True,
+                "cookies": stateless_jar,
+            }
+            if proxy_url:
+                try:
+                    owned_client = httpx.AsyncClient(proxy=proxy_url, **kwargs)
+                except TypeError:
+                    owned_client = httpx.AsyncClient(proxies=proxy_url, **kwargs)
+            else:
+                owned_client = httpx.AsyncClient(**kwargs)
+            client = owned_client
+
+        try:
+            for mode, body in attempts:
+                hdrs = dict(base_headers)
+                start_ts = time.monotonic()
+                if mode == "form":
+                    hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+                    resp = await client.post(TAPSI_TOKEN_URL, headers=hdrs, data=body)
+                else:
+                    hdrs["Content-Type"] = "application/json"
+                    resp = await client.post(TAPSI_TOKEN_URL, headers=hdrs, json=body)
+                ms = int((time.monotonic() - start_ts) * 1000)
+                try:
+                    js = resp.json()
+                    if not isinstance(js, dict):
+                        js = {}
+                except Exception:
+                    js = {}
+                new_acc, new_ref = _extract_tokens_from_response(resp, js)
+                _record_request_log(
+                    "POST",
+                    TAPSI_TOKEN_URL,
+                    resp.status_code,
+                    ms,
+                    proxy_url,
+                    note="REFRESH_OK" if new_acc else f"REFRESH_{resp.status_code} ({mode})",
+                )
+                if resp.status_code == 200 and new_acc:
+                    return {
+                        "ok": True,
+                        "access_token": new_acc,
+                        "refresh_token": new_ref or refresh_token,
+                        "updated_cookies": _build_updated_cookies_string(
+                            cookies_str, new_acc, new_ref or refresh_token
+                        ),
+                    }
+                last_err = f"HTTP {resp.status_code}: {(resp.text or '').strip()[:80]}"
+                # اگر 401/403 باشد ادامه دادن فرمت‌های دیگر فایده ندارد
+                if resp.status_code in (401, 403):
+                    break
+        finally:
+            if owned_client is not None:
+                await owned_client.aclose()
+    except Exception as e:
+        last_err = str(e)
+
+    return {"ok": False, "error": last_err or "refresh_failed"}
+
+
 async def inspect_tapsi_account_discounts(
     cookies_str: str,
     local_storage_str: str = "",
     proxy_cfg: dict = None,
     clients_pool: dict = None,
+    auto_refresh: bool = True,
 ) -> dict:
-    """بررسی آنلاین مرکز تخفیف یک نشست تپسی با پشتیبانی از پروکسی چرخشی و Pool."""
+    """بررسی آنلاین مرکز تخفیف یک نشست تپسی با پشتیبانی از پروکسی چرخشی، Pool و تمدید خودکار refreshToken."""
     checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     auth = extract_tapsi_auth_from_session(cookies_str, local_storage_str)
     cookie_header = auth["cookie_header"]
     access_token = auth["access_token"]
+    refresh_token = auth["refresh_token"]
 
     result = {
         "status": "unknown",
@@ -1931,6 +2357,7 @@ async def inspect_tapsi_account_discounts(
         "error": "",
         "checked_at": checked_at,
         "proxy_used": "اتصال مستقیم",
+        "refreshed": False,
         "total_discounts": 0,
         "food_count": 0,
         "cab_count": 0,
@@ -1943,7 +2370,7 @@ async def inspect_tapsi_account_discounts(
         "discounts": [],
     }
 
-    if not cookie_header and not access_token:
+    if not cookie_header and not access_token and not refresh_token:
         result["status"] = "no_auth"
         result["error"] = "کوکی یا توکن نشست در رکورد یافت نشد"
         return result
@@ -1954,9 +2381,26 @@ async def inspect_tapsi_account_discounts(
     proxy_url = pick_proxy_for_request(cfg)
     result["proxy_used"] = mask_proxy_url(proxy_url)
 
+    updated_cookies_str = ""
+
+    # اگر accessToken از قبل منقضی است ولی refreshToken معتبر داریم، ابتدا تمدید کن
+    if auto_refresh and (auth["access_expired"] or not access_token) and auth["refresh_valid"]:
+        ref_res = await refresh_tapsi_access_token(
+            cookies_str, refresh_token, timeout=timeout, proxy_url=proxy_url, clients_pool=clients_pool
+        )
+        if ref_res.get("ok"):
+            access_token = ref_res["access_token"]
+            updated_cookies_str = ref_res["updated_cookies"]
+            new_auth = extract_tapsi_auth_from_session(updated_cookies_str, local_storage_str)
+            cookie_header = new_auth["cookie_header"]
+            result["refreshed"] = True
+            result["_updated_cookies"] = updated_cookies_str
+
     headers = {}
     if cookie_header:
         headers["Cookie"] = cookie_header
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
 
     async def do_call(hdrs: dict, p_url: str):
         return await _async_http_json_request(
@@ -1984,11 +2428,22 @@ async def inspect_tapsi_account_discounts(
             result["proxy_used"] = "اتصال مستقیم (Fallback)"
             status, js, err = await do_call(headers, "")
 
-    # اگر 401 بود و access_token داشتیم، یک بار با Authorization: Bearer تست کن
-    if status == 401 and access_token:
-        bearer_headers = dict(headers)
-        bearer_headers["Authorization"] = f"Bearer {access_token}"
-        status, js, err = await do_call(bearer_headers, proxy_url)
+    # اگر 401 بود و هنوز تمدید نکرده‌ایم و refreshToken معتبر داریم، الان تمدید و دوباره تلاش کن
+    if status == 401 and auto_refresh and not result["refreshed"] and auth["refresh_valid"]:
+        ref_res = await refresh_tapsi_access_token(
+            cookies_str, refresh_token, timeout=timeout, proxy_url=proxy_url, clients_pool=clients_pool
+        )
+        if ref_res.get("ok"):
+            access_token = ref_res["access_token"]
+            updated_cookies_str = ref_res["updated_cookies"]
+            new_auth = extract_tapsi_auth_from_session(updated_cookies_str, local_storage_str)
+            retry_headers = {"Authorization": f"Bearer {access_token}"}
+            if new_auth["cookie_header"]:
+                retry_headers["Cookie"] = new_auth["cookie_header"]
+            status, js, err = await do_call(retry_headers, proxy_url)
+            if status == 200:
+                result["refreshed"] = True
+                result["_updated_cookies"] = updated_cookies_str
 
     result["http_status"] = status
     if status == 200 and isinstance(js, dict) and ("discounts" in js or "categories" in js):
@@ -2479,6 +2934,164 @@ def load_last_batch_records(user_id: int):
         return records, not_found
     except Exception:
         return [], []
+
+
+# ======================== موتور بازسازی دیتابیس (اصلاح شماره‌ها و حذف تکراری‌ها) ========================
+def rebuild_and_deduplicate_database(dry_run: bool = True) -> dict:
+    """
+    بازسازی کامل دیتابیس PostgreSQL:
+    1) استخراج شماره موبایل واقعی و global_user_id از داخل کوکی user و JWT هر رکورد
+    2) اصلاح ستون phone_number (رفع شماره تکراری/ثابت یا نامشخص)
+    3) شناسایی اکانت‌های تکراری بر اساس global_user_id (و در نبود آن، شماره موبایل واقعی)
+       و نگه‌داشتن بهترین/جدیدترین نشست برای هر اکانت
+    """
+    if not get_pg_pool():
+        return {"ok": False, "error": "دیتابیس PostgreSQL متصل نیست."}
+
+    total_scanned = 0
+    phones_fixed = 0
+    refreshable_expired = 0
+    unrecoverable_expired = 0
+    healthy_count = 0
+    no_identity_count = 0
+
+    # group_key -> list of candidate metadata dicts
+    groups = {}
+    updates_map = {}  # license_key -> (new_phone, global_user_id)
+
+    after_key = ""
+    while True:
+        batch = fetch_license_batch_for_scan(after_key, batch_size=250)
+        if not batch:
+            break
+        after_key = batch[-1].get("license_key") or ""
+        for rec in batch:
+            total_scanned += 1
+            lic = rec.get("license_key") or ""
+            old_phone = str(rec.get("phone_number") or "نامشخص").strip()
+            cookies_str = rec.get("cookies") or ""
+            ls_str = rec.get("local_storage") or "{}"
+            di = rec.get("discounts_info") or {}
+            d_status = str(rec.get("discount_status") or di.get("status") or "")
+
+            ident = extract_tapsi_identity_from_session(ls_str, cookies_str, old_phone)
+            real_phone = ident["phone_number"]
+            gid = ident["global_user_id"]
+
+            if d_status == "ok":
+                healthy_count += 1
+            elif ident["refresh_valid"]:
+                refreshable_expired += 1
+            else:
+                unrecoverable_expired += 1
+
+            # آیا شماره تغییر کرده و بهبود یافته؟
+            norm_real = normalize_iran_phone(real_phone)
+            if norm_real and norm_real != old_phone:
+                updates_map[lic] = (norm_real, gid)
+            elif gid:
+                extra = rec.get("extra_data") if isinstance(rec.get("extra_data"), dict) else {}
+                if extra.get("global_user_id") != gid:
+                    updates_map[lic] = (norm_real or old_phone, gid)
+
+            if gid:
+                gkey = f"uid:{gid}"
+            elif norm_real:
+                gkey = f"phone:{norm_real}"
+            else:
+                no_identity_count += 1
+                continue
+
+            # امتیازدهی برای انتخاب بهترین رکورد در هر گروه تکراری
+            score = (
+                1 if d_status == "ok" else 0,
+                1 if ident["refresh_valid"] else 0,
+                1 if (ident["has_access_token"] and not ident["access_expired"]) else 0,
+                safe_int(ident["refresh_exp"], 0),
+                safe_int(ident["access_exp"], 0),
+                str(rec.get("created_at") or ""),
+                safe_int(rec.get("storage_keys_count"), 0),
+                lic,
+            )
+            groups.setdefault(gkey, []).append({
+                "license_key": lic,
+                "score": score,
+                "real_phone": norm_real or old_phone,
+                "old_phone": old_phone,
+                "gid": gid,
+            })
+
+        if not after_key:
+            break
+
+    duplicate_groups = 0
+    keys_to_delete = []
+    kept_keys_set = set()
+
+    for gkey, items in groups.items():
+        if len(items) == 1:
+            kept_keys_set.add(items[0]["license_key"])
+            continue
+        duplicate_groups += 1
+        items.sort(key=lambda x: x["score"], reverse=True)
+        kept = items[0]
+        kept_keys_set.add(kept["license_key"])
+        for dup in items[1:]:
+            keys_to_delete.append(dup["license_key"])
+            updates_map.pop(dup["license_key"], None)
+
+    # شمارش دقیق رکوردهای نگه‌داشته‌شده که شماره‌شان اصلاح می‌شود
+    phone_updates_list = []
+    for lic, (new_ph, gid) in updates_map.items():
+        if lic in kept_keys_set or lic not in set(keys_to_delete):
+            phone_updates_list.append((new_ph, gid, lic))
+
+    # محاسبه دقیق تعداد شماره‌های تغییریافته
+    # (برای گزارش شفاف)
+    phones_fixed = len(phone_updates_list)
+    duplicates_removed = len(keys_to_delete)
+    unique_remaining = total_scanned - duplicates_removed
+
+    if not dry_run:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                # ۱) حذف تکراری‌ها در دسته‌های ۵۰۰ تایی
+                for i in range(0, len(keys_to_delete), 500):
+                    chunk = keys_to_delete[i : i + 500]
+                    cur.execute(
+                        "DELETE FROM tapsi_licenses WHERE license_key = ANY(%s)",
+                        (chunk,),
+                    )
+                # ۲) اصلاح شماره واقعی و ذخیره global_user_id در extra_data
+                if phone_updates_list:
+                    pg_extras.execute_batch(
+                        cur,
+                        """
+                        UPDATE tapsi_licenses
+                        SET phone_number = %s,
+                            extra_data = CASE
+                                WHEN %s <> '' THEN jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{global_user_id}', to_jsonb(%s::text), true)
+                                ELSE COALESCE(extra_data, '{}'::jsonb)
+                            END
+                        WHERE license_key = %s
+                        """,
+                        [(ph, gid, gid, lic) for ph, gid, lic in phone_updates_list],
+                        page_size=100,
+                    )
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "total_scanned": total_scanned,
+        "duplicate_groups": duplicate_groups,
+        "duplicates_removed": duplicates_removed,
+        "phones_fixed": phones_fixed,
+        "unique_remaining": unique_remaining,
+        "healthy_count": healthy_count,
+        "refreshable_expired": refreshable_expired,
+        "unrecoverable_expired": unrecoverable_expired,
+        "no_identity_count": no_identity_count,
+    }
 
 
 # ======================== بکاپ خودکار کانال، بازیابی (JSON) و مهاجرت از Redis ========================
@@ -3234,6 +3847,9 @@ def kb_discounts_menu(scope: str = "db") -> InlineKeyboardMarkup:
             InlineKeyboardButton("⚡ اسکن کل دیتابیس", callback_data="tapsi_scan_all_discounts"),
             InlineKeyboardButton("📋 چک لیست / فایل", callback_data="tapsi_batch_discounts_prompt"),
         ])
+        rows.append([
+            InlineKeyboardButton("♻️ احیا و اسکن منقضی‌ها (Refresh)", callback_data="tapsi_revive_expired"),
+        ])
     else:
         rows.append([
             InlineKeyboardButton("🔄 اسکن مجدد لیست", callback_data="tapsi_batch_rescan_discounts"),
@@ -3280,6 +3896,7 @@ def kb_database_menu() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("📊 اکسل (CSV)", callback_data="tapsi_export_csv"),
+            InlineKeyboardButton("🛠 بازسازی و حذف تکراری‌ها", callback_data="tapsi_rebuild_preview"),
         ],
         [
             InlineKeyboardButton("📦 بکاپ کامل (JSON)", callback_data="tapsi_backup_download_redis"),
@@ -3670,8 +4287,8 @@ async def execute_batch_check(message, user_id: int, raw_text: str):
             _STARTING_SCANS.discard(user_id)
 
 
-async def start_background_db_scan(message, user_id: int, total_count: int):
-    """اسکن جریانی (Keyset Pagination) کل دیتابیس PostgreSQL با مصرف رم بسیار پایین."""
+async def start_background_db_scan(message, user_id: int, total_count: int, only_expired: bool = False):
+    """اسکن جریانی (Keyset Pagination) کل دیتابیس یا سشن‌های منقضی PostgreSQL با تمدید خودکار توکن."""
     if user_id in _STARTING_SCANS or (user_id in ACTIVE_SCANS and not ACTIVE_SCANS[user_id]["task"].done()):
         await safe_reply_html(
             message,
@@ -3688,12 +4305,14 @@ async def start_background_db_scan(message, user_id: int, total_count: int):
             if proxy_cfg.get("enabled")
             else "اتصال مستقیم"
         )
+        scan_title = "احیا و اسکن سشن‌های منقضی" if only_expired else "اسکن جریانی کل دیتابیس PostgreSQL"
         status_msg = await safe_reply_html(
             message,
-            f"⏳ <b>اسکن جریانی کل دیتابیس PostgreSQL آغاز شد...</b>\n\n"
+            f"⏳ <b>{scan_title} آغاز شد...</b>\n\n"
             f"📊 پیشرفت: <code>0/{total_count}</code> (0%)\n"
             f"🛡 مسیر اتصال: <b>{esc(p_info)}</b>\n"
-            f"⚡ همزمانی: <code>{proxy_cfg.get('concurrency', 15)}</code>",
+            f"⚡ همزمانی: <code>{proxy_cfg.get('concurrency', 15)}</code>\n"
+            f"♻️ تمدید خودکار توکن (Refresh): <b>فعال</b>",
             reply_markup=kb_scan_progress(),
         )
 
@@ -3706,13 +4325,15 @@ async def start_background_db_scan(message, user_id: int, total_count: int):
             exp_c = 0
             blk_c = 0
             err_c = 0
+            refreshed_total = 0
             last_progress_ts = 0.0
             light_results = []
             after_key = ""
             batch_size = 40
             try:
                 while not cancel_event.is_set():
-                    batch = await run_db(fetch_license_batch_for_scan, after_key, batch_size)
+                    fetcher = fetch_expired_license_batch_for_scan if only_expired else fetch_license_batch_for_scan
+                    batch = await run_db(fetcher, after_key, batch_size)
                     if not batch:
                         break
                     after_key = batch[-1].get("license_key") or ""
@@ -3746,6 +4367,8 @@ async def start_background_db_scan(message, user_id: int, total_count: int):
                     for r in updated_batch:
                         done_total += 1
                         di = r.get("discounts_info") or {}
+                        if di.get("refreshed"):
+                            refreshed_total += 1
                         st = di.get("status")
                         if st == "ok" and safe_int(di.get("total_discounts"), 0) > 0:
                             with_d += 1
@@ -3765,11 +4388,13 @@ async def start_background_db_scan(message, user_id: int, total_count: int):
 
                 elapsed = round(time.monotonic() - t0, 1)
                 heading = (
-                    f"گزارش کامل اسکن دیتابیس ({elapsed} ثانیه)"
+                    f"{'گزارش احیا و اسکن منقضی‌ها' if only_expired else 'گزارش کامل اسکن دیتابیس'} ({elapsed} ثانیه)"
                     if not cancel_event.is_set()
-                    else f"اسکن دیتابیس متوقف شد ({elapsed} ثانیه)"
+                    else f"اسکن متوقف شد ({elapsed} ثانیه)"
                 )
                 summary_html = build_summary_html(light_results, heading)
+                if refreshed_total > 0:
+                    summary_html += f"\n♻️ نشست‌های احیاشده با RefreshToken: <b>{refreshed_total}</b>"
                 try:
                     await status_msg.edit_text(summary_html, reply_markup=kb_discounts_menu("db"), parse_mode="HTML")
                 except Exception:
@@ -4009,6 +4634,60 @@ async def check_all_discounts_cmd(update: Update, context: ContextTypes.DEFAULT_
         await safe_reply_html(update.effective_message, "⚠️ دیتابیس خالی است!")
         return
     await start_background_db_scan(update.effective_message, update.effective_user.id, total_lics)
+
+
+def _format_rebuild_report_html(res: dict) -> str:
+    if not res.get("ok"):
+        return f"❌ خطا در بازسازی دیتابیس: <code>{esc(res.get('error', 'نامشخص'))}</code>"
+    is_dry = bool(res.get("dry_run", True))
+    title = "پیش‌نمایش بازسازی و پاکسازی دیتابیس" if is_dry else "بازسازی و پاکسازی دیتابیس انجام شد"
+    action_note = (
+        "\n\n💡 <i>این فقط پیش‌نمایش است و هنوز هیچ رکوردی تغییر نکرده است. برای اجرا دکمه زیر را بزنید.</i>"
+        if is_dry
+        else "\n\n✅ <i>تمامی شماره‌های واقعی جایگزین و رکوردهای تکراری حذف شدند. اکنون می‌توانید «احیا و اسکن منقضی‌ها» را اجرا کنید.</i>"
+    )
+    return (
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🛠 <b>{title}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"🗂 کل رکوردهای بررسی‌شده: <code>{res['total_scanned']}</code>\n"
+        f"📱 شماره‌های قابل اصلاح / اصلاح‌شده: <code>{res['phones_fixed']}</code>\n"
+        f"👯 گروه‌های اکانت تکراری: <code>{res['duplicate_groups']}</code>\n"
+        f"🗑 رکوردهای تکراری {'قابل حذف' if is_dry else 'حذف‌شده'}: <code>{res['duplicates_removed']}</code>\n"
+        f"✨ اکانت‌های یکتای باقی‌مانده: <b>{res['unique_remaining']}</b>\n"
+        "──────────────────────\n"
+        f"🟢 نشست‌های سالم فعلی: <code>{res['healthy_count']}</code>\n"
+        f"♻️ منقضی دارای RefreshToken معتبر (قابل تلاش برای احیا): <code>{res['refreshable_expired']}</code>\n"
+        f"🔴 منقضی بدون RefreshToken معتبر: <code>{res['unrecoverable_expired']}</code>"
+        f"{action_note}"
+    )
+
+
+async def rebuild_db_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """پیش‌نمایش و اجرای بازسازی شماره‌ها و حذف تکراری‌های دیتابیس: /rebuild_db"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    wait_msg = await safe_reply_html(update.effective_message, "⏳ در حال آنالیز کل دیتابیس برای شناسایی شماره‌های اشتباه و اکانت‌های تکراری...")
+    res = await run_db(rebuild_and_deduplicate_database, True)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ اجرای بازسازی و حذف تکراری‌ها", callback_data="tapsi_rebuild_execute")],
+        [InlineKeyboardButton("🔙 منوی دیتابیس", callback_data="tapsi_menu_database")],
+    ]) if res.get("ok") else kb_database_menu()
+    try:
+        await wait_msg.edit_text(_format_rebuild_report_html(res), reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        await safe_reply_html(update.effective_message, _format_rebuild_report_html(res), reply_markup=kb)
+
+
+async def revive_expired_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """احیا و اسکن سشن‌های منقضی با RefreshToken: /revive_expired"""
+    if not update.effective_message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    exp_cnt = await run_db(count_expired_tapsi_licenses)
+    if exp_cnt <= 0:
+        await safe_reply_html(update.effective_message, "✅ هیچ نشست منقضی یا بررسی‌نشده‌ای در دیتابیس وجود ندارد.")
+        return
+    await start_background_db_scan(update.effective_message, update.effective_user.id, exp_cnt, only_expired=True)
 
 
 async def add_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4671,6 +5350,8 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🎟 <b>چکر تخفیف و پروکسی:</b>\n"
             "• بررسی تکی/لیستی: <code>/check TAPSI-XXXX-XXXX</code>\n"
             "• اسکن کل دیتابیس: <code>/check_all</code>\n"
+            "• احیای منقضی‌ها (Refresh): <code>/revive_expired</code>\n"
+            "• بازسازی شماره‌ها و حذف تکراری: <code>/rebuild_db</code>\n"
             "• توقف اسکن فعال: <code>/stop_scan</code>\n"
             "• تنظیمات پروکسی: <code>/proxy</code> | <code>/test_proxy</code>\n"
             "• ثبت سریع پروکسی: <code>/set_proxy ip:port</code> | <code>/proxy_off</code>\n"
@@ -4916,6 +5597,43 @@ async def tapsi_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer("⚡ اسکن جریانی کل دیتابیس شروع شد...")
         await start_background_db_scan(query.message, uid, total_lics)
+        return
+
+    if data_cb == "tapsi_revive_expired":
+        exp_cnt = await run_db(count_expired_tapsi_licenses)
+        if exp_cnt <= 0:
+            await query.answer("✅ هیچ نشست منقضی یا بررسی‌نشده‌ای وجود ندارد!", show_alert=True)
+            return
+        await query.answer("♻️ احیا و اسکن سشن‌های منقضی شروع شد...")
+        await start_background_db_scan(query.message, uid, exp_cnt, only_expired=True)
+        return
+
+    if data_cb == "tapsi_rebuild_preview":
+        await query.answer("⏳ در حال آنالیز دیتابیس...")
+        await safe_edit_html(
+            query,
+            "⏳ <b>در حال آنالیز کل دیتابیس برای استخراج شماره‌های واقعی و شناسایی تکراری‌ها...</b>",
+        )
+        res = await run_db(rebuild_and_deduplicate_database, True)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ اجرای بازسازی و حذف تکراری‌ها", callback_data="tapsi_rebuild_execute")],
+            [InlineKeyboardButton("🔙 منوی دیتابیس", callback_data="tapsi_menu_database")],
+        ]) if res.get("ok") else kb_database_menu()
+        await safe_edit_html(query, _format_rebuild_report_html(res), reply_markup=kb)
+        return
+
+    if data_cb == "tapsi_rebuild_execute":
+        await query.answer("🛠 در حال اجرای بازسازی و پاکسازی...")
+        await safe_edit_html(
+            query,
+            "⏳ <b>در حال اصلاح شماره‌ها و حذف اکانت‌های تکراری در PostgreSQL...</b>",
+        )
+        res = await run_db(rebuild_and_deduplicate_database, False)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("♻️ احیا و اسکن منقضی‌ها", callback_data="tapsi_revive_expired")],
+            [InlineKeyboardButton("🔙 منوی دیتابیس", callback_data="tapsi_menu_database")],
+        ])
+        await safe_edit_html(query, _format_rebuild_report_html(res), reply_markup=kb)
         return
 
     if data_cb == "tapsi_batch_discounts_prompt":
@@ -5396,6 +6114,8 @@ async def lifespan(app_instance: FastAPI):
             tg_application.add_handler(CommandHandler("delete", delete_tapsi_license))
             tg_application.add_handler(CommandHandler("check", check_discounts_cmd))
             tg_application.add_handler(CommandHandler("check_all", check_all_discounts_cmd))
+            tg_application.add_handler(CommandHandler("rebuild_db", rebuild_db_cmd))
+            tg_application.add_handler(CommandHandler("revive_expired", revive_expired_cmd))
             tg_application.add_handler(CommandHandler("stop_scan", stop_scan_cmd))
             tg_application.add_handler(CommandHandler("proxy", proxy_cmd))
             tg_application.add_handler(CommandHandler("set_proxy", set_proxy_cmd))
@@ -5494,7 +6214,10 @@ def _atomic_reserve_partner_and_save_license(
     clean_code = partner_code.strip().upper()
     license_key = generate_tapsi_license()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    detected_phone = extract_phone_from_session(raw_storage, raw_cookies, phone_number)
+    ident = extract_tapsi_identity_from_session(raw_storage, raw_cookies, phone_number)
+    detected_phone = ident["phone_number"]
+    global_user_id = ident["global_user_id"]
+    extra_meta = {"global_user_id": global_user_id} if global_user_id else {}
     try:
         storage_obj = json.loads(raw_storage)
         storage_keys_count = len(storage_obj) if isinstance(storage_obj, dict) else 1
@@ -5517,6 +6240,18 @@ def _atomic_reserve_partner_and_save_license(
                 if used >= limit:
                     return 403, {"detail": f"سهمیه ساخت لایسنس شما به پایان رسیده است ({used}/{limit}). جهت شارژ مجدد با مدیر هماهنگ کنید."}
 
+                # حذف نشست قبلی همین اکانت (در صورت وجود) برای جلوگیری از تکراری شدن دیتابیس
+                if global_user_id:
+                    cur.execute(
+                        "DELETE FROM tapsi_licenses WHERE extra_data->>'global_user_id' = %s",
+                        (global_user_id,),
+                    )
+                elif normalize_iran_phone(detected_phone):
+                    cur.execute(
+                        "DELETE FROM tapsi_licenses WHERE phone_number = %s",
+                        (detected_phone,),
+                    )
+
                 new_used = used + 1
                 cur.execute(
                     "UPDATE tapsi_partners SET used = %s WHERE code = %s",
@@ -5526,8 +6261,8 @@ def _atomic_reserve_partner_and_save_license(
                     """
                     INSERT INTO tapsi_licenses (
                         license_key, phone_number, partner_code, partner_name,
-                        cookies, local_storage, storage_keys_count, created_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        cookies, local_storage, storage_keys_count, created_at, extra_data
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         license_key,
@@ -5538,6 +6273,7 @@ def _atomic_reserve_partner_and_save_license(
                         raw_storage or "{}",
                         storage_keys_count,
                         now_str,
+                        pg_extras.Json(extra_meta),
                     ),
                 )
 
@@ -5796,4 +6532,3 @@ async def health_check():
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
-
